@@ -1,0 +1,402 @@
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use comfy_table::presets::UTF8_FULL;
+use comfy_table::{modifiers::UTF8_ROUND_CORNERS, Cell, Color, ContentArrangement, Table};
+use owo_colors::OwoColorize;
+use serde::Serialize;
+
+use crate::i18n::Language;
+use crate::models::{AccountSnapshot, FetchState, QuotaBucket};
+use crate::store::mask_key;
+
+/// Format a floating-point credit number with thousands separators.
+pub fn format_credits(val: f64) -> String {
+    let clamped = if val.is_finite() { val.max(0.0) } else { 0.0 };
+    if (clamped - clamped.round()).abs() < 0.05 {
+        format_with_commas(clamped.round() as i64)
+    } else {
+        let rounded = (clamped * 10.0).round() / 10.0;
+        let whole = rounded.trunc() as i64;
+        let frac = ((rounded - (whole as f64)).abs() * 10.0).round() as i64;
+        format!("{}.{}", format_with_commas(whole), frac)
+    }
+}
+
+fn format_with_commas(n: i64) -> String {
+    let sign = if n < 0 { "-" } else { "" };
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (i, ch) in digits.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    let formatted: String = out.chars().rev().collect();
+    format!("{sign}{formatted}")
+}
+
+/// Render a plain Unicode progress bar without ANSI colors (for TUI or plain logs).
+pub fn render_bar_plain(pct: f64, width: usize) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * (width as f64)).round() as usize;
+    let filled = filled.min(width);
+    let empty = width - filled;
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+}
+
+/// Render an ANSI-colored progress bar matching Qoder CLI's 80% / 95% thresholds.
+pub fn render_bar_ansi(pct: f64, width: usize) -> String {
+    let plain = render_bar_plain(pct, width);
+    if pct >= 95.0 {
+        plain.red().to_string()
+    } else if pct >= 80.0 {
+        plain.yellow().to_string()
+    } else {
+        plain.green().to_string()
+    }
+}
+
+/// Format an optional UTC expiration timestamp as `YYYY-MM-DD (Nd)` or localized expired label.
+pub fn format_expiry(dt: Option<DateTime<Utc>>, lang: Language) -> String {
+    let Some(exp) = dt else {
+        return "-".to_string();
+    };
+    let date_str = exp.format("%Y-%m-%d").to_string();
+    let diff = exp.signed_duration_since(Utc::now());
+    let days = diff.num_days();
+    if diff.num_seconds() < 0 {
+        format!("{date_str} ({})", lang.expiry_expired())
+    } else if days == 0 {
+        format!("{date_str} ({})", lang.expiry_lt_one_day())
+    } else {
+        format!("{date_str} ({days}{})", lang.expiry_days_suffix())
+    }
+}
+
+/// Summarize optional Add-on and Org Resource Package buckets concisely.
+pub fn format_extra_buckets(
+    addon: Option<&QuotaBucket>,
+    org: Option<&QuotaBucket>,
+    lang: Language,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(a) = addon.filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0)) {
+        parts.push(format!(
+            "{} {}/{}",
+            lang.addon_prefix(),
+            format_credits(a.remaining),
+            format_credits(a.total)
+        ));
+    }
+    if let Some(o) = org.filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0)) {
+        parts.push(format!(
+            "{} {}/{}",
+            lang.org_prefix(),
+            format_credits(o.remaining),
+            format_credits(o.total)
+        ));
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+/// Render the multi-account credit table and summary footer.
+pub fn render_accounts_table(
+    snapshots: &[AccountSnapshot],
+    has_process_override: bool,
+    user_token: Option<&str>,
+    process_token: Option<&str>,
+    cfg_path: &str,
+    lang: Language,
+) -> String {
+    let headers = lang.table_headers();
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(headers.into_iter().map(Cell::new).collect::<Vec<_>>());
+
+    let mut total_remaining = 0.0;
+    let mut err_count = 0usize;
+
+    for snap in snapshots {
+        let active_eff = snap.is_active_effective(has_process_override);
+        let (st_text, st_color) = match &snap.state {
+            FetchState::Err(_) => {
+                err_count += 1;
+                (if active_eff { "*!" } else { "!" }, Color::Red)
+            }
+            _ if snap
+                .account
+                .cached_quota
+                .as_ref()
+                .is_some_and(|q| q.is_quota_exceeded) =>
+            {
+                (if active_eff { "*~" } else { "~" }, Color::Yellow)
+            }
+            _ if active_eff => ("*", Color::Green),
+            _ if snap.is_active_user => ("U", Color::Cyan),
+            _ => (" ", Color::White),
+        };
+
+        let reg_tag = snap.account.effective_region().short_tag();
+        let reg_cell = match snap.account.effective_region() {
+            crate::models::Region::China => Cell::new(reg_tag).fg(Color::Magenta),
+            crate::models::Region::Global => Cell::new(reg_tag).fg(Color::Cyan),
+            crate::models::Region::Auto => Cell::new(reg_tag).fg(Color::DarkGrey),
+        };
+
+        let identity = snap
+            .account
+            .cached_profile
+            .as_ref()
+            .and_then(|p| p.email.clone().or_else(|| p.username.clone()))
+            .unwrap_or_else(|| mask_key(&snap.account.key));
+
+        let plan_type = snap
+            .account
+            .cached_quota
+            .as_ref()
+            .and_then(|q| q.user_type.as_deref())
+            .or_else(|| {
+                snap.account
+                    .cached_profile
+                    .as_ref()
+                    .and_then(|p| p.user_type.as_deref())
+            })
+            .unwrap_or("-");
+
+        let acct_plan_str = if plan_type != "-" {
+            format!("{identity}\n({plan_type})")
+        } else {
+            identity
+        };
+
+        let (plan_col, extra_col, exp_col) = match &snap.state {
+            FetchState::Err(err) => {
+                let short_err: String = err.chars().take(48).collect();
+                (
+                    Cell::new(format!("ERR: {short_err}")).fg(Color::Red),
+                    Cell::new("-"),
+                    Cell::new("-"),
+                )
+            }
+            _ => {
+                if let Some(q) = &snap.account.cached_quota {
+                    total_remaining += q.total_remaining();
+                    let plan_cell = if let Some(plan) = &q.plan {
+                        let bar = render_bar_ansi(plan.percentage, 10);
+                        let txt = format!(
+                            "{bar} {}/{} ({:.0}%)",
+                            format_credits(plan.remaining),
+                            format_credits(plan.total),
+                            plan.percentage
+                        );
+                        let c = Cell::new(txt);
+                        if plan.percentage >= 95.0 {
+                            c.fg(Color::Red)
+                        } else if plan.percentage >= 80.0 {
+                            c.fg(Color::Yellow)
+                        } else {
+                            c
+                        }
+                    } else {
+                        Cell::new(format!(
+                            "{} {}",
+                            format_credits(q.total_remaining()),
+                            lang.rem_short()
+                        ))
+                    };
+
+                    let extra = format_extra_buckets(q.addon.as_ref(), q.org.as_ref(), lang);
+                    let exp = format_expiry(q.expires_at, lang);
+                    (plan_cell, Cell::new(extra), Cell::new(exp))
+                } else {
+                    (
+                        Cell::new(lang.not_fetched()).fg(Color::DarkGrey),
+                        Cell::new("-"),
+                        Cell::new("-"),
+                    )
+                }
+            }
+        };
+
+        let name_cell = if active_eff {
+            Cell::new(&snap.account.name).fg(Color::Green)
+        } else {
+            Cell::new(&snap.account.name)
+        };
+
+        table.add_row(vec![
+            Cell::new(st_text).fg(st_color),
+            name_cell,
+            reg_cell,
+            Cell::new(acct_plan_str),
+            plan_col,
+            extra_col,
+            exp_col,
+        ]);
+    }
+
+    let mut out = String::new();
+    out.push_str(&table.to_string());
+    out.push('\n');
+
+    let active_summary = match (process_token, user_token, lang) {
+        (Some(p), Some(u), Language::Zh) if p == u => {
+            let name = snapshots
+                .iter()
+                .find(|s| s.account.key == p)
+                .map(|s| s.account.name.as_str())
+                .unwrap_or("外部密钥");
+            format!("当前生效: {name}（User 环境变量与当前终端已同步）")
+        }
+        (Some(p), Some(u), Language::En) if p == u => {
+            let name = snapshots
+                .iter()
+                .find(|s| s.account.key == p)
+                .map(|s| s.account.name.as_str())
+                .unwrap_or("external key");
+            format!("Active: {name} (User + current shell synced)")
+        }
+        (Some(p), _, Language::Zh) => {
+            let name = snapshots
+                .iter()
+                .find(|s| s.account.key == p)
+                .map(|s| s.account.name.as_str())
+                .unwrap_or("外部密钥");
+            format!("当前生效（进程覆盖）: {name} ({})", mask_key(p))
+        }
+        (Some(p), _, Language::En) => {
+            let name = snapshots
+                .iter()
+                .find(|s| s.account.key == p)
+                .map(|s| s.account.name.as_str())
+                .unwrap_or("external key");
+            format!("Active (process override): {name} ({})", mask_key(p))
+        }
+        (None, Some(u), Language::Zh) => {
+            let name = snapshots
+                .iter()
+                .find(|s| s.account.key == u)
+                .map(|s| s.account.name.as_str())
+                .unwrap_or("外部密钥");
+            format!("当前生效（User 环境变量）: {name} — 重开终端或执行 `qsw init powershell --install` 即可自动同步当前终端")
+        }
+        (None, Some(u), Language::En) => {
+            let name = snapshots
+                .iter()
+                .find(|s| s.account.key == u)
+                .map(|s| s.account.name.as_str())
+                .unwrap_or("external key");
+            format!("Active (User env): {name} — open a new shell or run `qsw init powershell --install` to sync current shell")
+        }
+        (None, None, Language::Zh) => "当前生效: 本地浏览器 (~/.qoder)".to_string(),
+        (None, None, Language::En) => "Active: Local Browser (~/.qoder)".to_string(),
+    };
+
+    match lang {
+        Language::Zh => {
+            out.push_str(&format!(
+                "账号数: {} | 剩余总积分: {} {} | 配置文件: {}\n",
+                snapshots.len(),
+                format_credits(total_remaining),
+                lang.credits_unit(),
+                cfg_path
+            ));
+            out.push_str(&format!("{active_summary}\n"));
+            if err_count > 0 {
+                out.push_str("提示: 执行 `qsw doctor <别名> --raw` 可查看异常接口的脱敏原始响应。\n");
+            }
+        }
+        Language::En => {
+            out.push_str(&format!(
+                "Accounts: {} | Total Remaining: {} {} | Config: {}\n",
+                snapshots.len(),
+                format_credits(total_remaining),
+                lang.credits_unit(),
+                cfg_path
+            ));
+            out.push_str(&format!("{active_summary}\n"));
+            if err_count > 0 {
+                out.push_str("Tip: run `qsw doctor <name> --raw` to inspect failing endpoints.\n");
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Serialize)]
+struct JsonAccountView<'a> {
+    name: &'a str,
+    masked_key: String,
+    region: crate::models::Region,
+    effective_region: crate::models::Region,
+    endpoint: String,
+    note: Option<&'a str>,
+    is_active_effective: bool,
+    is_active_user: bool,
+    is_active_process: bool,
+    state: &'static str,
+    error: Option<&'a str>,
+    profile: Option<&'a crate::models::AccountProfile>,
+    quota: Option<&'a crate::models::QuotaUsage>,
+    total_remaining: f64,
+}
+
+#[derive(Serialize)]
+struct JsonListOutput<'a> {
+    total_accounts: usize,
+    total_remaining: f64,
+    accounts: Vec<JsonAccountView<'a>>,
+}
+
+/// Serialize accounts with masked keys into formatted JSON.
+pub fn render_accounts_json(
+    snapshots: &[AccountSnapshot],
+    has_process_override: bool,
+) -> Result<String> {
+    let mut total_remaining = 0.0;
+    let views: Vec<JsonAccountView> = snapshots
+        .iter()
+        .map(|s| {
+            total_remaining += s.remaining_credits();
+            let (state, error) = match &s.state {
+                FetchState::Idle => ("idle", None),
+                FetchState::Loading => ("loading", None),
+                FetchState::Ok => ("ok", None),
+                FetchState::Err(e) => ("error", Some(e.as_str())),
+            };
+            JsonAccountView {
+                name: &s.account.name,
+                masked_key: mask_key(&s.account.key),
+                region: s.account.region,
+                effective_region: s.account.effective_region(),
+                endpoint: s.account.effective_endpoint(),
+                note: s.account.note.as_deref(),
+                is_active_effective: s.is_active_effective(has_process_override),
+                is_active_user: s.is_active_user,
+                is_active_process: s.is_active_process,
+                state,
+                error,
+                profile: s.account.cached_profile.as_ref(),
+                quota: s.account.cached_quota.as_ref(),
+                total_remaining: s.remaining_credits(),
+            }
+        })
+        .collect();
+
+    let payload = JsonListOutput {
+        total_accounts: views.len(),
+        total_remaining,
+        accounts: views,
+    };
+
+    Ok(serde_json::to_string_pretty(&payload)?)
+}

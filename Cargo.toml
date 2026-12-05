@@ -1,0 +1,32 @@
+[package]
+name = "qoder-switch"
+version = "0.1.0"
+edition = "2021"
+description = "View Qoder CLI account credits and switch Personal Access Tokens across Global and CN regions"
+
+[[bin]]
+name = "qsw"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+ratatui = "0.29"
+crossterm = "0.28"
+comfy-table = "7"
+owo-colors = "4"
+anyhow = "1"
+futures = "0.3"
+rpassword = "7"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,19 @@
+/target
+
+# Local key & account config files (never commit)
+accounts.json
+accounts.json.tmp
+*.local.json
+.qoder-switch/
+
+# Batch import & secret files
+keys.txt
+keys.json
+*keys*.txt
+*keys*.json
+*.key
+*.pat
+*.secret
+.env
+.env.*
+!.env.example

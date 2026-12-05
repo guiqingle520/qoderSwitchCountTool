@@ -1,0 +1,912 @@
+mod api;
+mod cli;
+mod env_switch;
+mod format;
+mod i18n;
+mod models;
+mod runner;
+mod store;
+mod tui;
+
+use std::io::{self, Read};
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use clap::Parser;
+use owo_colors::OwoColorize;
+use serde_json::json;
+
+use crate::api::{AccountFetchResult, QoderClient};
+use crate::cli::{Cli, Commands};
+use crate::env_switch::{
+    clear_user_persistent_token, format_env_snippet, init_script, install_powershell_profile,
+    read_process_token, read_user_persistent_token, set_user_persistent_token, ShellKind,
+};
+use crate::format::{
+    format_credits, render_accounts_json, render_accounts_table,
+};
+use crate::i18n::Language;
+use crate::models::{
+    pick_best_account, sort_snapshots, AccountRecord, AccountSnapshot, AppConfig, FetchState,
+    Region, SortBy,
+};
+use crate::runner::{locate_cli_binary, query_qodercli_status, resolve_cli_bin, run_qodercli};
+use crate::store::{
+    add_account, config_path, find_account, find_account_mut, find_by_key, load_config, mask_key,
+    next_default_name, parse_import_content, remove_account, rename_account, save_config,
+};
+use crate::tui::{run_tui, TuiExitAction};
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("{} {err:#}", "Error:".red().bold());
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let mut cfg = load_config()?;
+    let lang = cli
+        .lang
+        .or_else(Language::from_env)
+        .unwrap_or(cfg.settings.language);
+    let client = QoderClient::new(cfg.settings.timeout_secs)?;
+
+    match cli.command.unwrap_or(Commands::Tui) {
+        Commands::Tui => {
+            let action = run_tui(cfg.clone(), client, lang).await?;
+            if let TuiExitAction::RunAccount(acc) = action {
+                let latest_cfg = load_config().unwrap_or(cfg);
+                let cli_bin = resolve_cli_bin(&latest_cfg.settings, acc.effective_region());
+                let code = run_qodercli(&cli_bin, Some(&acc.key), &[])?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+        }
+        Commands::Ls {
+            json,
+            no_refresh,
+            sort,
+        } => {
+            handle_ls(&mut cfg, &client, json, no_refresh, sort, lang).await?;
+        }
+        Commands::Add {
+            name,
+            key,
+            region,
+            base_url,
+            note,
+            no_verify,
+            force,
+        } => {
+            handle_add(
+                &mut cfg, &client, name, key, region, base_url, note, no_verify, force,
+            )
+            .await?;
+        }
+        Commands::Import {
+            file,
+            region,
+            no_verify,
+            force,
+        } => {
+            handle_import(&mut cfg, &client, &file, region, no_verify, force).await?;
+        }
+        Commands::Rm { name } => {
+            let removed = remove_account(&mut cfg, &name)?;
+            save_config(&cfg)?;
+            println!(
+                "Removed account '{}' ({}).",
+                removed.name,
+                mask_key(&removed.key)
+            );
+        }
+        Commands::Rename { old, new } => {
+            rename_account(&mut cfg, &old, &new)?;
+            save_config(&cfg)?;
+            println!("Renamed account '{old}' -> '{new}'.");
+        }
+        Commands::Edit {
+            name,
+            key,
+            region,
+            base_url,
+            clear_base_url,
+            note,
+        } => {
+            handle_edit(&mut cfg, &name, key, region, base_url, clear_base_url, note)?;
+        }
+        Commands::Use { name, best } => {
+            handle_use(&mut cfg, &client, name, best).await?;
+        }
+        Commands::Auto => {
+            handle_use(&mut cfg, &client, None, true).await?;
+        }
+        Commands::Clear => {
+            clear_user_persistent_token()?;
+            println!("Cleared global User QODER_PERSONAL_ACCESS_TOKEN (reverted to local browser auth).");
+            if read_process_token().is_some() {
+                println!(
+                    "Note: current shell still has QODER_PERSONAL_ACCESS_TOKEN set. Run `Remove-Item Env:QODER_PERSONAL_ACCESS_TOKEN` or open a new shell."
+                );
+            }
+        }
+        Commands::Run {
+            name,
+            best,
+            browser,
+            args,
+        } => {
+            handle_run(&mut cfg, &client, name, best, browser, args).await?;
+        }
+        Commands::Env { name, clear, shell } => {
+            handle_env(&cfg, name, clear, shell)?;
+        }
+        Commands::Init {
+            shell,
+            install,
+            profile_path,
+        } => {
+            handle_init(shell, install, profile_path)?;
+        }
+        Commands::Status { verify_cli, json } => {
+            handle_status(&cfg, verify_cli, json, lang)?;
+        }
+        Commands::Doctor { name, raw } => {
+            handle_doctor(&cfg, &client, name, raw).await?;
+        }
+        Commands::Lang { language } => {
+            handle_lang(&mut cfg, language)?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn refresh_snapshots(
+    cfg: &mut AppConfig,
+    client: &QoderClient,
+    do_refresh: bool,
+) -> Result<Vec<AccountSnapshot>> {
+    let process_token = read_process_token();
+    let user_token = read_user_persistent_token().ok().flatten();
+
+    if !do_refresh || cfg.accounts.is_empty() {
+        return Ok(cfg
+            .accounts
+            .iter()
+            .cloned()
+            .map(|a| {
+                AccountSnapshot::from_record(a, process_token.as_deref(), user_token.as_deref())
+            })
+            .collect());
+    }
+
+    let results = client.fetch_all_accounts(&cfg.accounts).await;
+    let now = Utc::now();
+    let mut snapshots = Vec::with_capacity(cfg.accounts.len());
+    let mut dirty = false;
+
+    for (acc, res) in cfg.accounts.iter_mut().zip(results) {
+        if let Some(reg) = res.detected_region {
+            if acc.detected_region != Some(reg) {
+                acc.detected_region = Some(reg);
+                dirty = true;
+            }
+        }
+        let state = match res.outcome {
+            Ok((quota, profile)) => {
+                acc.cached_quota = Some(quota);
+                if let Some(p) = profile {
+                    acc.cached_profile = Some(p);
+                }
+                acc.last_checked_at = Some(now);
+                dirty = true;
+                FetchState::Ok
+            }
+            Err(err) => FetchState::Err(err),
+        };
+        let mut snap = AccountSnapshot::from_record(
+            acc.clone(),
+            process_token.as_deref(),
+            user_token.as_deref(),
+        );
+        snap.state = state;
+        snapshots.push(snap);
+    }
+
+    if dirty {
+        save_config(cfg)?;
+    }
+
+    Ok(snapshots)
+}
+
+async fn handle_ls(
+    cfg: &mut AppConfig,
+    client: &QoderClient,
+    json: bool,
+    no_refresh: bool,
+    sort: SortBy,
+    lang: Language,
+) -> Result<()> {
+    let process_token = read_process_token();
+    let user_token = read_user_persistent_token().ok().flatten();
+    let has_process_override = process_token.is_some();
+
+    let mut snapshots = refresh_snapshots(cfg, client, !no_refresh).await?;
+    sort_snapshots(&mut snapshots, sort);
+
+    if json {
+        println!("{}", render_accounts_json(&snapshots, has_process_override)?);
+        return Ok(());
+    }
+
+    if snapshots.is_empty() {
+        match lang {
+            Language::Zh => println!(
+                "暂未配置任何 Qoder 账号。\n添加账号: qsw add <别名> --key <PAT>\n批量导入: qsw import keys.txt"
+            ),
+            Language::En => println!(
+                "No Qoder accounts configured yet.\nAdd one with: qsw add <name> --key <PAT>\nOr import a file: qsw import keys.txt"
+            ),
+        }
+        return Ok(());
+    }
+
+    let cfg_path_str = config_path()?.display().to_string();
+    print!(
+        "{}",
+        render_accounts_table(
+            &snapshots,
+            has_process_override,
+            user_token.as_deref(),
+            process_token.as_deref(),
+            &cfg_path_str,
+            lang
+        )
+    );
+    Ok(())
+}
+
+fn read_key_from_input(key_arg: Option<String>, prompt: &str) -> Result<String> {
+    let raw = match key_arg.as_deref() {
+        Some("-") => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .context("Failed reading key from stdin")?;
+            buf
+        }
+        Some(k) => k.to_string(),
+        None => rpassword::prompt_password(prompt).context("Failed reading key from terminal")?,
+    };
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("Key cannot be empty");
+    }
+    Ok(trimmed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_add(
+    cfg: &mut AppConfig,
+    client: &QoderClient,
+    name: Option<String>,
+    key: Option<String>,
+    region: Region,
+    base_url: Option<String>,
+    note: Option<String>,
+    no_verify: bool,
+    force: bool,
+) -> Result<()> {
+    let resolved_key = read_key_from_input(key, "Enter Qoder PAT key: ")?;
+    let resolved_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| next_default_name(cfg));
+
+    let mut record = AccountRecord {
+        name: resolved_name.clone(),
+        key: resolved_key,
+        region,
+        detected_region: None,
+        base_url: base_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+        note: note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+        added_at: Utc::now(),
+        cached_profile: None,
+        cached_quota: None,
+        last_checked_at: None,
+    };
+
+    if !no_verify {
+        let res = client.fetch_account(&record).await;
+        apply_fetch_to_record(&mut record, res).context(
+            "Key verification failed (pass --no-verify to save offline anyway)",
+        )?;
+    }
+
+    add_account(cfg, record.clone(), force)?;
+    save_config(cfg)?;
+
+    let rem_str = record
+        .cached_quota
+        .as_ref()
+        .map(|q| format!(" | Remaining: {} credits", format_credits(q.total_remaining())))
+        .unwrap_or_default();
+    println!(
+        "Saved account '{}' ({}) [{}]{}",
+        record.name,
+        mask_key(&record.key),
+        record.effective_region().short_tag(),
+        rem_str
+    );
+    Ok(())
+}
+
+fn apply_fetch_to_record(record: &mut AccountRecord, res: AccountFetchResult) -> Result<()> {
+    if let Some(reg) = res.detected_region {
+        record.detected_region = Some(reg);
+    }
+    match res.outcome {
+        Ok((quota, profile)) => {
+            record.cached_quota = Some(quota);
+            if let Some(p) = profile {
+                record.cached_profile = Some(p);
+            }
+            record.last_checked_at = Some(Utc::now());
+            Ok(())
+        }
+        Err(err) => bail!("{err}"),
+    }
+}
+
+async fn handle_import(
+    cfg: &mut AppConfig,
+    client: &QoderClient,
+    file: &PathBuf,
+    default_region: Region,
+    no_verify: bool,
+    force: bool,
+) -> Result<()> {
+    let content = std::fs::read_to_string(file)
+        .with_context(|| format!("Failed reading import file {}", file.display()))?;
+    let entries = parse_import_content(&content)?;
+    if entries.is_empty() {
+        println!("No entries found in {}", file.display());
+        return Ok(());
+    }
+
+    let mut staged = Vec::with_capacity(entries.len());
+    let mut temp_cfg = cfg.clone();
+
+    for entry in entries {
+        let name = entry
+            .name
+            .unwrap_or_else(|| next_default_name(&temp_cfg));
+        let rec = AccountRecord {
+            name: name.clone(),
+            key: entry.key,
+            region: entry.region.unwrap_or(default_region),
+            detected_region: None,
+            base_url: None,
+            note: entry.note,
+            added_at: Utc::now(),
+            cached_profile: None,
+            cached_quota: None,
+            last_checked_at: None,
+        };
+        if let Err(e) = add_account(&mut temp_cfg, rec.clone(), force) {
+            eprintln!("Skip '{}': {e}", rec.name);
+            continue;
+        }
+        staged.push(rec);
+    }
+
+    if staged.is_empty() {
+        bail!("No new valid entries to import.");
+    }
+
+    let mut imported = 0usize;
+    let mut failed = 0usize;
+
+    if no_verify {
+        for rec in staged {
+            add_account(cfg, rec, force)?;
+            imported += 1;
+        }
+    } else {
+        let results = client.fetch_all_accounts(&staged).await;
+        for (mut rec, res) in staged.into_iter().zip(results) {
+            match apply_fetch_to_record(&mut rec, res) {
+                Ok(()) => {
+                    let rem = rec
+                        .cached_quota
+                        .as_ref()
+                        .map(|q| format_credits(q.total_remaining()))
+                        .unwrap_or_else(|| "-".to_string());
+                    println!(
+                        "  {} {} [{}] ({} credits remaining)",
+                        "OK".green().bold(),
+                        rec.name,
+                        rec.effective_region().short_tag(),
+                        rem
+                    );
+                    add_account(cfg, rec, force)?;
+                    imported += 1;
+                }
+                Err(err) => {
+                    eprintln!("  {} {} ({err})", "FAIL".red().bold(), rec.name);
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    save_config(cfg)?;
+    println!("Imported {imported} account(s), failed/skipped {failed}.");
+    Ok(())
+}
+
+fn handle_edit(
+    cfg: &mut AppConfig,
+    name: &str,
+    key: Option<String>,
+    region: Option<Region>,
+    base_url: Option<String>,
+    clear_base_url: bool,
+    note: Option<String>,
+) -> Result<()> {
+    let resolved_key = match key {
+        Some(k) => Some(read_key_from_input(Some(k), "Enter new Qoder PAT key: ")?),
+        None => None,
+    };
+
+    let acc = find_account_mut(cfg, name)
+        .with_context(|| format!("Account '{name}' not found"))?;
+
+    let mut clear_cache = false;
+    if let Some(new_key) = resolved_key {
+        acc.key = new_key;
+        clear_cache = true;
+    }
+    if let Some(reg) = region {
+        acc.region = reg;
+        acc.detected_region = None;
+        clear_cache = true;
+    }
+    if clear_base_url {
+        acc.base_url = None;
+        clear_cache = true;
+    } else if let Some(url) = base_url {
+        let t = url.trim().to_string();
+        acc.base_url = (!t.is_empty()).then_some(t);
+        clear_cache = true;
+    }
+    if let Some(n) = note {
+        let t = n.trim().to_string();
+        acc.note = (!t.is_empty()).then_some(t);
+    }
+
+    if clear_cache {
+        acc.cached_quota = None;
+        acc.cached_profile = None;
+        acc.last_checked_at = None;
+    }
+
+    let display_name = acc.name.clone();
+    save_config(cfg)?;
+    println!("Updated account '{display_name}'.");
+    Ok(())
+}
+
+async fn handle_use(
+    cfg: &mut AppConfig,
+    client: &QoderClient,
+    name: Option<String>,
+    best: bool,
+) -> Result<()> {
+    let (target_name, target_key, extra_info) = if best {
+        if cfg.accounts.is_empty() {
+            bail!("No accounts configured. Add one first with `qsw add`.");
+        }
+        let snapshots = refresh_snapshots(cfg, client, true).await?;
+        let winner = pick_best_account(&snapshots)
+            .context("No healthy non-exceeded account with remaining credits found")?;
+        (
+            winner.account.name.clone(),
+            winner.account.key.clone(),
+            format!(" ({} credits remaining)", format_credits(winner.remaining_credits())),
+        )
+    } else if let Some(n) = name {
+        let acc = find_account(cfg, &n)
+            .with_context(|| format!("Account '{n}' not found"))?;
+        (acc.name.clone(), acc.key.clone(), String::new())
+    } else {
+        bail!("Specify an account name or pass `--best` (or use `qsw auto`).");
+    };
+
+    set_user_persistent_token(&target_key)?;
+    println!(
+        "Switched global User QODER_PERSONAL_ACCESS_TOKEN -> '{}' ({}){}",
+        target_name,
+        mask_key(&target_key),
+        extra_info
+    );
+
+    if read_process_token().as_deref() != Some(target_key.as_str()) {
+        println!(
+            "Tip: to apply in the current PowerShell session right now, run:\n  {}",
+            format_env_snippet(Some(&target_key), ShellKind::PowerShell)
+        );
+        println!("Or install auto-sync once via: qsw init powershell --install");
+    }
+
+    Ok(())
+}
+
+async fn handle_run(
+    cfg: &mut AppConfig,
+    client: &QoderClient,
+    name: Option<String>,
+    best: bool,
+    browser: bool,
+    args: Vec<String>,
+) -> Result<()> {
+    if browser {
+        let cli_bin = resolve_cli_bin(&cfg.settings, Region::Auto);
+        let code = run_qodercli(&cli_bin, None, &args)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    let (cli_bin, key) = if best {
+        if cfg.accounts.is_empty() {
+            bail!("No accounts configured. Add one first with `qsw add`.");
+        }
+        let snapshots = refresh_snapshots(cfg, client, true).await?;
+        let winner = pick_best_account(&snapshots)
+            .context("No healthy non-exceeded account with remaining credits found")?;
+        let bin = resolve_cli_bin(&cfg.settings, winner.account.effective_region());
+        println!(
+            "Launching {bin} with best account '{}' ({} credits remaining)...",
+            winner.account.name,
+            format_credits(winner.remaining_credits())
+        );
+        (bin, winner.account.key.clone())
+    } else if let Some(n) = name {
+        let acc = find_account(cfg, &n)
+            .with_context(|| format!("Account '{n}' not found"))?;
+        let bin = resolve_cli_bin(&cfg.settings, acc.effective_region());
+        (bin, acc.key.clone())
+    } else {
+        bail!("Specify an account name, `--best`, or `--browser`.");
+    };
+
+    let code = run_qodercli(&cli_bin, Some(&key), &args)?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+fn handle_env(
+    cfg: &AppConfig,
+    name: Option<String>,
+    clear: bool,
+    shell: ShellKind,
+) -> Result<()> {
+    if clear {
+        println!("{}", format_env_snippet(None, shell));
+        return Ok(());
+    }
+
+    if let Some(n) = name {
+        let acc = find_account(cfg, &n)
+            .with_context(|| format!("Account '{n}' not found"))?;
+        println!("{}", format_env_snippet(Some(&acc.key), shell));
+        return Ok(());
+    }
+
+    let user_tok = read_user_persistent_token().ok().flatten();
+    println!("{}", format_env_snippet(user_tok.as_deref(), shell));
+    Ok(())
+}
+
+fn handle_init(shell: ShellKind, install: bool, profile_path: Option<PathBuf>) -> Result<()> {
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("qsw"));
+    if install {
+        if shell != ShellKind::PowerShell {
+            bail!("`--install` is only supported for PowerShell profiles; run `qsw init {shell:?}` and source the output in your shell rc.");
+        }
+        let updated = install_powershell_profile(&exe_path, profile_path.as_deref())?;
+        for path in updated {
+            println!("Installed qsw shell wrapper into: {}", path.display());
+        }
+        println!("Reload your profile with `. $PROFILE` or restart PowerShell to activate.");
+        return Ok(());
+    }
+
+    println!("{}", init_script(shell, &exe_path));
+    Ok(())
+}
+
+fn handle_lang(cfg: &mut AppConfig, language: Option<Language>) -> Result<()> {
+    match language {
+        Some(new_lang) => {
+            cfg.settings.language = new_lang;
+            save_config(cfg)?;
+            match new_lang {
+                Language::Zh => println!("已将默认界面语言切换为：中文 (zh)"),
+                Language::En => println!("Default UI language set to: English (en)"),
+            }
+        }
+        None => {
+            let current = cfg.settings.language;
+            match current {
+                Language::Zh => println!("当前默认界面语言：中文 (zh)。可通过 `qsw lang en` 切换为英文。"),
+                Language::En => println!("Current default UI language: English (en). Run `qsw lang zh` to switch to Chinese."),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_status(cfg: &AppConfig, verify_cli: bool, json_out: bool, lang: Language) -> Result<()> {
+    let process_token = read_process_token();
+    let user_token = read_user_persistent_token().ok().flatten();
+
+    let process_account = process_token
+        .as_deref()
+        .and_then(|t| find_by_key(cfg, t))
+        .map(|a| a.name.clone());
+    let user_account = user_token
+        .as_deref()
+        .and_then(|t| find_by_key(cfg, t))
+        .map(|a| a.name.clone());
+
+    let effective_source = if process_token.is_some() {
+        "process_env"
+    } else if user_token.is_some() {
+        "user_env"
+    } else {
+        "local_browser"
+    };
+
+    let cli_status = if verify_cli {
+        Some(
+            query_qodercli_status(&cfg.settings.cli_bin, None)
+                .map_err(|e| e.to_string()),
+        )
+    } else {
+        None
+    };
+
+    if json_out {
+        let cli_json = match &cli_status {
+            Some(Ok(v)) => json!({"ok": true, "data": v}),
+            Some(Err(e)) => json!({"ok": false, "error": e}),
+            None => serde_json::Value::Null,
+        };
+        let payload = json!({
+            "language": lang.code(),
+            "effective_source": effective_source,
+            "process_token_set": process_token.is_some(),
+            "process_masked_key": process_token.as_deref().map(mask_key),
+            "process_account": process_account,
+            "user_token_set": user_token.is_some(),
+            "user_masked_key": user_token.as_deref().map(mask_key),
+            "user_account": user_account,
+            "synced": process_token == user_token,
+            "cli_status": cli_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    match lang {
+        Language::Zh => {
+            println!("当前生效认证源 : {effective_source}");
+            println!(
+                "进程级 PAT     : {}",
+                match (&process_token, &process_account) {
+                    (Some(t), Some(n)) => format!("{n} ({})", mask_key(t)),
+                    (Some(t), None) => format!("外部密钥 ({})", mask_key(t)),
+                    (None, _) => "<未设置>".to_string(),
+                }
+            );
+            println!(
+                "User 级 PAT    : {}",
+                match (&user_token, &user_account) {
+                    (Some(t), Some(n)) => format!("{n} ({})", mask_key(t)),
+                    (Some(t), None) => format!("外部密钥 ({})", mask_key(t)),
+                    (None, _) => "<未设置>".to_string(),
+                }
+            );
+            if process_token != user_token {
+                println!("同步状态       : 未同步（请重启终端或执行 `qsw init powershell --install`）");
+            } else {
+                println!("同步状态       : 已同步");
+            }
+            if let Some(res) = cli_status {
+                match res {
+                    Ok(val) => {
+                        println!("qodercli 状态  : {}", serde_json::to_string_pretty(&val)?);
+                    }
+                    Err(e) => {
+                        println!("qodercli 状态  : 失败 ({e})");
+                    }
+                }
+            }
+        }
+        Language::En => {
+            println!("Effective Auth Source : {effective_source}");
+            println!(
+                "Process Env Token     : {}",
+                match (&process_token, &process_account) {
+                    (Some(t), Some(n)) => format!("{n} ({})", mask_key(t)),
+                    (Some(t), None) => format!("external ({})", mask_key(t)),
+                    (None, _) => "<not set>".to_string(),
+                }
+            );
+            println!(
+                "User Persistent Token : {}",
+                match (&user_token, &user_account) {
+                    (Some(t), Some(n)) => format!("{n} ({})", mask_key(t)),
+                    (Some(t), None) => format!("external ({})", mask_key(t)),
+                    (None, _) => "<not set>".to_string(),
+                }
+            );
+            if process_token != user_token {
+                println!("Sync Status           : OUT OF SYNC (new terminal or `qsw init` needed)");
+            } else {
+                println!("Sync Status           : Synced");
+            }
+            if let Some(res) = cli_status {
+                match res {
+                    Ok(val) => {
+                        println!(
+                            "qodercli status       : {}",
+                            serde_json::to_string_pretty(&val)?
+                        );
+                    }
+                    Err(e) => {
+                        println!("qodercli status       : ERROR ({e})");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_doctor(
+    cfg: &AppConfig,
+    client: &QoderClient,
+    name: Option<String>,
+    raw: bool,
+) -> Result<()> {
+    let cfg_file = config_path()?;
+    println!("Config Path   : {} (exists: {})", cfg_file.display(), cfg_file.exists());
+    println!("Saved Accounts: {}", cfg.accounts.len());
+
+    let cli_bin = &cfg.settings.cli_bin;
+    let located = locate_cli_binary(cli_bin)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "NOT FOUND on PATH".to_string());
+    println!("qodercli Bin  : {cli_bin} -> {located}");
+
+    match query_qodercli_status(cli_bin, None) {
+        Ok(val) => {
+            let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("?");
+            let auth = val
+                .get("auth_source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let user = val
+                .get("email")
+                .or_else(|| val.get("username"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            println!("qodercli Probe: OK (version={ver}, auth_source={auth}, user={user})");
+        }
+        Err(e) => {
+            println!("qodercli Probe: FAILED ({e})");
+        }
+    }
+
+    let (glb_probe, cn_probe) = tokio::join!(
+        client.probe_endpoint(Region::Global.base_url()),
+        client.probe_endpoint(Region::China.base_url())
+    );
+    println!(
+        "Global API    : {} -> {}",
+        Region::Global.base_url(),
+        match glb_probe {
+            Ok(code) => format!("reachable (probe HTTP {code})"),
+            Err(e) => format!("unreachable ({e})"),
+        }
+    );
+    println!(
+        "China API     : {} -> {}",
+        Region::China.base_url(),
+        match cn_probe {
+            Ok(code) => format!("reachable (probe HTTP {code})"),
+            Err(e) => format!("unreachable ({e})"),
+        }
+    );
+
+    let target_account = match name {
+        Some(n) => Some(
+            find_account(cfg, &n)
+                .with_context(|| format!("Account '{n}' not found"))?
+                .clone(),
+        ),
+        None if raw => {
+            let active_key = read_process_token().or_else(|| read_user_persistent_token().ok().flatten());
+            active_key
+                .as_deref()
+                .and_then(|k| find_by_key(cfg, k))
+                .cloned()
+                .or_else(|| cfg.accounts.first().cloned())
+        }
+        None => None,
+    };
+
+    if let Some(acc) = target_account {
+        println!("\nAccount Diagnostics: '{}' ({})", acc.name, mask_key(&acc.key));
+        let endpoints: Vec<String> = if let Some(custom) = &acc.base_url {
+            vec![custom.clone()]
+        } else {
+            match acc.region {
+                Region::Global => vec![Region::Global.base_url().to_string()],
+                Region::China => vec![Region::China.base_url().to_string()],
+                Region::Auto => vec![
+                    Region::Global.base_url().to_string(),
+                    Region::China.base_url().to_string(),
+                ],
+            }
+        };
+
+        for ep in endpoints {
+            let diag = client.fetch_raw_diagnostics(&ep, &acc.key).await;
+            println!("  Endpoint: {}", diag.base_url);
+            println!(
+                "    POST /api/v1/jobToken/exchange -> status={:?} err={:?}",
+                diag.exchange_status, diag.exchange_error
+            );
+            if raw {
+                if let Some(b) = &diag.exchange_body {
+                    println!("      body: {}", serde_json::to_string_pretty(b)?);
+                }
+            }
+            println!(
+                "    GET  /api/v2/quota/usage       -> status={:?} err={:?}",
+                diag.quota_status, diag.quota_error
+            );
+            if raw {
+                if let Some(b) = &diag.quota_body {
+                    println!("      body: {}", serde_json::to_string_pretty(b)?);
+                }
+            }
+            println!(
+                "    GET  /api/v1/userinfo          -> status={:?} err={:?}",
+                diag.userinfo_status, diag.userinfo_error
+            );
+            if raw {
+                if let Some(b) = &diag.userinfo_body {
+                    println!("      body: {}", serde_json::to_string_pretty(b)?);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
