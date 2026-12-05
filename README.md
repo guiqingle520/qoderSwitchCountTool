@@ -12,14 +12,21 @@ cargo install --path .
 
 ```powershell
 cargo build --release
-# 输出位于 target\release\qsw.exe
 ```
 
-### 下载 GitHub 自动构建的 Windows x64 版
+Windows 的输出是 `target/release/qsw.exe`，macOS 的输出是 `target/release/qsw`。
 
-推送到 `main` 时会自动打包。也可以打开 [Package Windows x64 工作流](https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-windows.yml)，点击 **Run workflow** 手动构建。
+### 下载 GitHub 自动构建的版本
 
-构建成功后，在本次运行的 **Artifacts** 区域下载 `qsw-windows-x64`。ZIP 只包含 `qsw.exe` 和 `README.md`，解压后可在 PowerShell 中运行 `./qsw.exe`。
+推送到 `main` 时会自动打包。也可以打开对应工作流，点击 **Run workflow** 手动构建。构建成功后，在本次运行的 **Artifacts** 区域下载对应文件。
+
+| 系统 | 下载文件 | 工作流 |
+| --- | --- | --- |
+| Windows x64 | `qsw-windows-x64.zip` | [Package Windows x64](https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-windows.yml) |
+| Mac Intel | `qsw-macos-x64.tar.gz` | [Package macOS](https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-macos.yml) |
+| Mac M 系列（Apple Silicon） | `qsw-macos-arm64.tar.gz` | [Package macOS](https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-macos.yml) |
+
+每个压缩包只包含程序和 `README.md`。解压后，在 Windows PowerShell 中运行 `./qsw.exe`，在 macOS 终端中进入解压目录并运行 `./qsw`。
 
 ## 快速开始
 
@@ -56,6 +63,8 @@ qsw
 
 ### 4. 切换账号或单次启动 qodercli
 
+Windows 可通过 `qsw use`、`qsw auto` 和 `qsw clear` 修改用户级环境变量。Windows 和 macOS 都可以用 `qsw run` 为本次启动的 `qodercli` 指定账号。
+
 ```powershell
 # 全局切换 User 级 QODER_PERSONAL_ACCESS_TOKEN
 qsw use work
@@ -73,7 +82,17 @@ qsw run --browser
 qsw run work -- -p "你好"
 ```
 
-### 5. 让当前 PowerShell 窗口立即同步切换（推荐）
+macOS 可以在当前 zsh 或 Bash 窗口内切换。以下命令假设你在 `qsw` 的解压目录中：
+
+```sh
+# 在当前终端使用 work 账号
+eval "$(./qsw env work --shell bash)"
+
+# 清除当前终端的 PAT，恢复浏览器登录
+eval "$(./qsw env --clear --shell bash)"
+```
+
+### 5. 让 Windows PowerShell 窗口立即同步切换（推荐）
 
 由于子进程无法直接修改父终端的进程级环境变量，建议执行一次安装命令将 `qsw` 包装函数写入你的 PowerShell `$PROFILE`（幂等更新）：
 

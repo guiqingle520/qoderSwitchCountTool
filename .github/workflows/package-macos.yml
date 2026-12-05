@@ -1,0 +1,66 @@
+name: Package macOS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            package: qsw-macos-x64
+          - arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            package: qsw-macos-arm64
+    env:
+      QSW_ARCH: ${{ matrix.arch }}
+      QSW_TARGET: ${{ matrix.target }}
+      QSW_PACKAGE: ${{ matrix.package }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target "$QSW_TARGET"
+
+      - name: Build and test release
+        run: |
+          cargo +stable build --release --locked --target "$QSW_TARGET"
+          cargo +stable test --release --locked --target "$QSW_TARGET"
+
+      - name: Verify and package executable
+        shell: bash
+        run: |
+          package_dir="$RUNNER_TEMP/$QSW_PACKAGE"
+          mkdir -p "$package_dir"
+          install -m 755 "target/$QSW_TARGET/release/qsw" "$package_dir/qsw"
+          install -m 644 README.md "$package_dir/README.md"
+
+          lipo -verify_arch "$QSW_ARCH" "$package_dir/qsw"
+          "$package_dir/qsw" --version
+          QSW_CONFIG_DIR="$RUNNER_TEMP/qsw-smoke-test" "$package_dir/qsw" ls --no-refresh
+
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/$QSW_PACKAGE.tar.gz" -C "$package_dir" qsw README.md
+
+      - name: Upload macOS package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/${{ matrix.package }}.tar.gz
+          archive: false
+          if-no-files-found: error
