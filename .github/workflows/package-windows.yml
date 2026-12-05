@@ -1,0 +1,48 @@
+name: Package Windows x64
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      QSW_TARGET: x86_64-pc-windows-msvc
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target $env:QSW_TARGET
+
+      - name: Build release executable
+        run: cargo +stable build --release --locked --target $env:QSW_TARGET
+
+      - name: Verify and stage package files
+        shell: pwsh
+        run: |
+          $executable = "target/$env:QSW_TARGET/release/qsw.exe"
+          & $executable --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $packageDir = Join-Path $env:RUNNER_TEMP 'qsw-windows-x64'
+          New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
+          Copy-Item -LiteralPath $executable, 'README.md' -Destination $packageDir
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qsw-windows-x64
+          path: |
+            ${{ runner.temp }}/qsw-windows-x64/qsw.exe
+            ${{ runner.temp }}/qsw-windows-x64/README.md
+          if-no-files-found: error

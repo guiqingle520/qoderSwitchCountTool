@@ -15,6 +15,12 @@ cargo build --release
 # 输出位于 target\release\qsw.exe
 ```
 
+### 下载 GitHub 自动构建的 Windows x64 版
+
+推送到 `main` 时会自动打包。也可以打开 [Package Windows x64 工作流](https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-windows.yml)，点击 **Run workflow** 手动构建。
+
+构建成功后，在本次运行的 **Artifacts** 区域下载 `qsw-windows-x64`。ZIP 只包含 `qsw.exe` 和 `README.md`，解压后可在 PowerShell 中运行 `./qsw.exe`。
+
 ## 快速开始
 
 ### 1. 添加多个 Key
