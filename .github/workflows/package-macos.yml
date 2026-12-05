@@ -52,7 +52,7 @@ jobs:
           install -m 755 "target/$QSW_TARGET/release/qsw" "$package_dir/qsw"
           install -m 644 README.md "$package_dir/README.md"
 
-          lipo -verify_arch "$QSW_ARCH" "$package_dir/qsw"
+          lipo "$package_dir/qsw" -verify_arch "$QSW_ARCH"
           "$package_dir/qsw" --version
           QSW_CONFIG_DIR="$RUNNER_TEMP/qsw-smoke-test" "$package_dir/qsw" ls --no-refresh
 
