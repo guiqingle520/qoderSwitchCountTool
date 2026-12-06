@@ -150,6 +150,15 @@ qsw env work --shell powershell | Invoke-Expression
 for /f "delims=" %i in ('qsw env work --shell cmd') do %i
 ```
 
+### Windows Git Bash (Orca / IDE Bash Terminals)
+
+If you launch `qodercli` / `qoderclicn` inside Git Bash or Orca's embedded Bash terminals, install the auto-sync block into `~/.bash_profile` (and `~/.bashrc` if present) so every new Git Bash window automatically syncs both PAT variables from Windows User Registry on startup:
+
+```sh
+qsw init bash --install
+source ~/.bash_profile
+```
+
 ### macOS (zsh / Bash)
 
 ```sh

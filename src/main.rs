@@ -26,8 +26,9 @@ use crate::api::{AccountFetchResult, QoderClient};
 use crate::cli::{Cli, Commands};
 use crate::env_switch::{
     clear_user_persistent_token_for, format_env_snippet_for, format_env_sync_snippets,
-    init_script, install_powershell_profile, read_process_tokens, read_user_persistent_tokens,
-    set_user_persistent_token_for, ShellKind, ENV_CN_TOKEN_KEY, ENV_TOKEN_KEY,
+    init_script, install_bash_profile, install_powershell_profile, read_process_tokens,
+    read_user_persistent_tokens, set_user_persistent_token_for, ShellKind, ENV_CN_TOKEN_KEY,
+    ENV_TOKEN_KEY,
 };
 use crate::format::{
     format_credits, render_accounts_json, render_accounts_table,
@@ -868,7 +869,7 @@ async fn handle_env(
     Ok(())
 }
 
-// 处理 `qsw init`：打印 Shell 包装脚本或向 PowerShell Profile 写入同步包装函数
+// 处理 `qsw init`：打印 Shell 包装脚本或向 PowerShell / Bash Profile 写入同步包装函数
 fn handle_init(
     shell: ShellKind,
     install: bool,
@@ -877,14 +878,23 @@ fn handle_init(
 ) -> Result<()> {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("qsw"));
     if install {
-        if shell != ShellKind::PowerShell {
-            bail!(lang.cli_err_install_powershell_only(&format!("{shell:?}")));
-        }
-        let updated = install_powershell_profile(&exe_path, profile_path.as_deref())?;
+        let (updated, hint) = match shell {
+            ShellKind::PowerShell => (
+                install_powershell_profile(&exe_path, profile_path.as_deref())?,
+                lang.cli_init_reload_hint(),
+            ),
+            ShellKind::Bash => (
+                install_bash_profile(&exe_path, profile_path.as_deref())?,
+                lang.cli_init_reload_hint_bash(),
+            ),
+            ShellKind::Cmd => {
+                bail!(lang.cli_err_install_powershell_only(&format!("{shell:?}")));
+            }
+        };
         for path in updated {
             println!("{}", lang.cli_init_installed(&path.display().to_string()));
         }
-        println!("{}", lang.cli_init_reload_hint());
+        println!("{hint}");
         return Ok(());
     }
 
