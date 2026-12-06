@@ -4,6 +4,7 @@
 //! 主循环每 80ms 轮询一次以推进加载动画、自动清理过期 Toast 并响应键盘操作和弹窗输入。
 
 use std::io::{self, Stdout};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -29,8 +30,12 @@ use crate::env_switch::{
 use crate::format::{format_credits, format_expiry, format_extra_buckets, render_bar_plain};
 use crate::i18n::Language;
 use crate::models::{
-    pick_best_account, sort_snapshots, AccountRecord, AccountSnapshot, AppConfig, FetchState,
-    Region, SortBy,
+    clean_path_display, pick_best_account, sort_snapshots, AccountRecord, AccountSnapshot,
+    AppConfig, AppSettings, FetchState, Region, SortBy,
+};
+use crate::runner::{
+    default_launch_dir, list_subdirectories, list_windows_drives, pick_directory_native,
+    validate_working_dir,
 };
 use crate::store::{add_account, mask_key, next_default_name, remove_account, save_config};
 use crate::updater::{
@@ -47,7 +52,10 @@ const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 #[derive(Debug, Clone)]
 pub enum TuiExitAction {
     Quit,
-    RunAccount(Box<AccountRecord>),
+    RunAccount {
+        account: Box<AccountRecord>,
+        working_dir: PathBuf,
+    },
     Update,
 }
 
@@ -63,6 +71,7 @@ enum TuiMessage {
         result: std::result::Result<Option<UpdateCheckCache>, String>,
         manual: bool,
     },
+    DirPicked(std::result::Result<Option<PathBuf>, String>),
 }
 
 // 新增账号弹窗的焦点输入字段
@@ -118,12 +127,128 @@ impl Default for AddModalState {
     }
 }
 
+// 启动工作目录选择弹窗的焦点区域
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunDirFocus {
+    Input,
+    Recent,
+    Browse,
+}
+
+// 启动 `qodercli` 工作目录选择弹窗状态
+#[derive(Debug, Clone)]
+struct RunDirModalState {
+    account: AccountRecord,
+    input: String,
+    focus: RunDirFocus,
+    recent_dirs: Vec<String>,
+    recent_idx: usize,
+    browse_dir: PathBuf,
+    showing_drives: bool,
+    browse_entries: Vec<PathBuf>,
+    browse_idx: usize,
+    picking_native: bool,
+    error: Option<String>,
+}
+
+impl RunDirModalState {
+    // 根据当前上下文智能确定初始推荐目录，加载有效的最近历史与子目录列表
+    fn new(account: AccountRecord, settings: &AppSettings) -> Self {
+        let initial_dir = default_launch_dir(settings);
+        let input = clean_path_display(&initial_dir);
+        let recent_dirs: Vec<String> = settings
+            .recent_dirs
+            .iter()
+            .filter(|d| Path::new(d).is_dir())
+            .cloned()
+            .collect();
+        let browse_entries = list_subdirectories(&initial_dir);
+
+        Self {
+            account,
+            input,
+            focus: RunDirFocus::Input,
+            recent_dirs,
+            recent_idx: 0,
+            browse_dir: initial_dir,
+            showing_drives: false,
+            browse_entries,
+            browse_idx: 0,
+            picking_native: false,
+            error: None,
+        }
+    }
+
+    // 切换当前浏览目录并刷新子目录清单，可选同步更新上方路径输入框
+    fn set_browse_dir(&mut self, dir: PathBuf, sync_input: bool) {
+        self.showing_drives = false;
+        self.browse_entries = list_subdirectories(&dir);
+        self.browse_idx = 0;
+        if sync_input {
+            self.input = clean_path_display(&dir);
+        }
+        self.browse_dir = dir;
+    }
+
+    fn total_browse_rows(&self) -> usize {
+        if self.showing_drives {
+            self.browse_entries.len()
+        } else {
+            // 索引 0 为 `.`（在此启动），索引 1 为 `..`（上级/磁盘列表）
+            2 + self.browse_entries.len()
+        }
+    }
+
+    fn next_focus(&self) -> RunDirFocus {
+        match self.focus {
+            RunDirFocus::Input => {
+                if self.recent_dirs.is_empty() {
+                    RunDirFocus::Browse
+                } else {
+                    RunDirFocus::Recent
+                }
+            }
+            RunDirFocus::Recent => RunDirFocus::Browse,
+            RunDirFocus::Browse => RunDirFocus::Input,
+        }
+    }
+
+    fn prev_focus(&self) -> RunDirFocus {
+        match self.focus {
+            RunDirFocus::Input => RunDirFocus::Browse,
+            RunDirFocus::Recent => RunDirFocus::Input,
+            RunDirFocus::Browse => {
+                if self.recent_dirs.is_empty() {
+                    RunDirFocus::Input
+                } else {
+                    RunDirFocus::Recent
+                }
+            }
+        }
+    }
+
+    // 返回上级目录；若已在 Windows 盘符根目录则切换至磁盘列表
+    fn go_parent_or_drives(&mut self) {
+        if self.showing_drives {
+            return;
+        }
+        if let Some(parent) = self.browse_dir.parent().map(Path::to_path_buf) {
+            self.set_browse_dir(parent, true);
+        } else if cfg!(windows) {
+            self.showing_drives = true;
+            self.browse_entries = list_windows_drives();
+            self.browse_idx = 0;
+        }
+    }
+}
+
 // 当前激活的居中弹窗类型
 #[derive(Debug, Clone)]
 enum Modal {
     None,
     Add(AddModalState),
     ConfirmDelete { name: String },
+    RunDir(Box<RunDirModalState>),
 }
 
 // RAII 终端守卫：进入原始模式与备用屏幕，并在 Drop 时自动还原正常终端与光标
@@ -631,6 +756,241 @@ impl TuiApp {
             _ => {}
         }
     }
+
+    // 打开启动工作目录选择弹窗
+    fn open_run_dir_modal(&mut self, account: AccountRecord) {
+        let state = RunDirModalState::new(account, &self.config.settings);
+        self.modal = Modal::RunDir(Box::new(state));
+    }
+
+    // 在阻塞线程池中异步调用系统原生文件夹选择对话框，避免阻塞 TUI 事件循环
+    fn spawn_native_dir_picker(&mut self, initial_dir: Option<PathBuf>) {
+        let tx = self.tx.clone();
+        let prompt = self.lang.picker_prompt().to_string();
+        tokio::task::spawn_blocking(move || {
+            let res = pick_directory_native(initial_dir.as_deref(), &prompt)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(TuiMessage::DirPicked(res));
+        });
+    }
+
+    // 接收原生文件夹选择结果并回填输入框与目录浏览器
+    fn apply_picked_dir(&mut self, res: std::result::Result<Option<PathBuf>, String>) {
+        let Modal::RunDir(ref mut state) = self.modal else {
+            return;
+        };
+        state.picking_native = false;
+        match res {
+            Ok(Some(path)) => {
+                state.error = None;
+                let resolved = validate_working_dir(&path.to_string_lossy()).unwrap_or(path);
+                state.set_browse_dir(resolved, true);
+                state.focus = RunDirFocus::Input;
+            }
+            Ok(None) => {
+                self.set_toast(self.lang.modal_run_dir_pick_cancelled(), false);
+            }
+            Err(err) => {
+                state.error = Some(err);
+            }
+        }
+    }
+
+    // 校验目标目录、记入 `recent_dirs` 历史并返回退出 TUI 启动动作
+    fn confirm_run_dir(&mut self, raw: &str) -> Option<TuiExitAction> {
+        let validated = match validate_working_dir(raw) {
+            Ok(dir) => dir,
+            Err(err) => {
+                if let Modal::RunDir(ref mut state) = self.modal {
+                    state.error = Some(err.to_string());
+                }
+                return None;
+            }
+        };
+
+        self.config.settings.record_recent_dir(&validated);
+        let _ = save_config(&self.config);
+
+        let account = match &self.modal {
+            Modal::RunDir(state) => state.account.clone(),
+            _ => return None,
+        };
+        self.modal = Modal::None;
+        Some(TuiExitAction::RunAccount {
+            account: Box::new(account),
+            working_dir: validated,
+        })
+    }
+
+    // 处理“选择工作目录”弹窗内的按键事件
+    fn handle_run_dir_modal_key(&mut self, key: KeyEvent) -> Option<TuiExitAction> {
+        let Modal::RunDir(ref mut state) = self.modal else {
+            return None;
+        };
+
+        if key.code == KeyCode::Esc {
+            self.modal = Modal::None;
+            return None;
+        }
+
+        // Ctrl+O 调起系统原生文件夹选择器
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O'))
+        {
+            if !state.picking_native {
+                state.picking_native = true;
+                state.error = None;
+                let init = validate_working_dir(&state.input)
+                    .ok()
+                    .or_else(|| state.browse_dir.is_dir().then(|| state.browse_dir.clone()));
+                self.set_toast(self.lang.modal_run_dir_picking(), false);
+                self.spawn_native_dir_picker(init);
+            }
+            return None;
+        }
+
+        if state.picking_native {
+            return None;
+        }
+
+        match key.code {
+            KeyCode::Tab => {
+                state.focus = state.next_focus();
+                return None;
+            }
+            KeyCode::BackTab => {
+                state.focus = state.prev_focus();
+                return None;
+            }
+            _ => {}
+        }
+
+        match state.focus {
+            RunDirFocus::Input => match key.code {
+                KeyCode::Char('u') | KeyCode::Char('U')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    state.input.clear();
+                    state.error = None;
+                }
+                KeyCode::Backspace => {
+                    state.input.pop();
+                    state.error = None;
+                }
+                KeyCode::Down => {
+                    state.focus = if state.recent_dirs.is_empty() {
+                        RunDirFocus::Browse
+                    } else {
+                        RunDirFocus::Recent
+                    };
+                }
+                KeyCode::Enter => {
+                    let raw = state.input.clone();
+                    return self.confirm_run_dir(&raw);
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.input.push(c);
+                    state.error = None;
+                }
+                _ => {}
+            },
+            RunDirFocus::Recent => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if state.recent_idx == 0 {
+                        state.focus = RunDirFocus::Input;
+                    } else {
+                        state.recent_idx -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if state.recent_idx + 1 >= state.recent_dirs.len() {
+                        state.focus = RunDirFocus::Browse;
+                    } else {
+                        state.recent_idx += 1;
+                    }
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(dir_str) = state.recent_dirs.get(state.recent_idx).cloned() {
+                        if let Ok(valid) = validate_working_dir(&dir_str) {
+                            state.error = None;
+                            state.set_browse_dir(valid, true);
+                            state.focus = RunDirFocus::Browse;
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(dir_str) = state.recent_dirs.get(state.recent_idx).cloned() {
+                        return self.confirm_run_dir(&dir_str);
+                    }
+                }
+                _ => {}
+            },
+            RunDirFocus::Browse => {
+                let total = state.total_browse_rows();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if state.browse_idx == 0 {
+                            state.focus = if state.recent_dirs.is_empty() {
+                                RunDirFocus::Input
+                            } else {
+                                RunDirFocus::Recent
+                            };
+                        } else {
+                            state.browse_idx -= 1;
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if state.browse_idx + 1 < total {
+                            state.browse_idx += 1;
+                        }
+                    }
+                    KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => {
+                        state.error = None;
+                        state.go_parent_or_drives();
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        if state.showing_drives {
+                            if let Some(drv) = state.browse_entries.get(state.browse_idx).cloned() {
+                                state.error = None;
+                                state.set_browse_dir(drv, true);
+                            }
+                        } else if state.browse_idx == 1 {
+                            state.error = None;
+                            state.go_parent_or_drives();
+                        } else if state.browse_idx >= 2 {
+                            if let Some(sub) =
+                                state.browse_entries.get(state.browse_idx - 2).cloned()
+                            {
+                                state.error = None;
+                                state.set_browse_dir(sub, true);
+                            }
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if state.showing_drives {
+                            if let Some(drv) = state.browse_entries.get(state.browse_idx).cloned() {
+                                state.error = None;
+                                state.set_browse_dir(drv, true);
+                            }
+                        } else if state.browse_idx == 0 {
+                            let dir_str = clean_path_display(&state.browse_dir);
+                            return self.confirm_run_dir(&dir_str);
+                        } else if state.browse_idx == 1 {
+                            state.error = None;
+                            state.go_parent_or_drives();
+                        } else if let Some(sub) =
+                            state.browse_entries.get(state.browse_idx - 2).cloned()
+                        {
+                            state.error = None;
+                            state.set_browse_dir(sub, true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
 }
 
 /// 启动交互式 TUI 面板主循环，并返回退出后需衔接执行的动作（`Quit` 或 `RunAccount`）。
@@ -660,7 +1020,7 @@ pub async fn run_tui(
     app.spawn_update_check(false);
 
     let exit_action = loop {
-        // 先排空所有已到达的异步账号刷新与版本检测结果
+        // 先排空所有已到达的异步账号刷新、版本检测与文件夹选择结果
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 TuiMessage::AccountUpdated { name, key, result } => {
@@ -668,6 +1028,9 @@ pub async fn run_tui(
                 }
                 TuiMessage::UpdateChecked { result, manual } => {
                     app.apply_update_check(result, manual);
+                }
+                TuiMessage::DirPicked(res) => {
+                    app.apply_picked_dir(res);
                 }
             }
         }
@@ -709,6 +1072,12 @@ pub async fn run_tui(
                         app.handle_delete_modal_key(key);
                         continue;
                     }
+                    Modal::RunDir(_) => {
+                        if let Some(action) = app.handle_run_dir_modal_key(key) {
+                            break action;
+                        }
+                        continue;
+                    }
                     Modal::None => {}
                 }
 
@@ -723,8 +1092,8 @@ pub async fn run_tui(
                         }
                     }
                     KeyCode::Char('x') => {
-                        if let Some(snap) = app.selected_snapshot() {
-                            break TuiExitAction::RunAccount(Box::new(snap.account.clone()));
+                        if let Some(snap) = app.selected_snapshot().cloned() {
+                            app.open_run_dir_modal(snap.account);
                         }
                     }
                     KeyCode::Char('b') => app.switch_best(),
@@ -779,6 +1148,7 @@ fn render_ui(f: &mut Frame, app: &mut TuiApp) {
         Modal::None => {}
         Modal::Add(state) => render_add_modal(f, area, state, app.lang),
         Modal::ConfirmDelete { name } => render_delete_modal(f, area, name, app.lang),
+        Modal::RunDir(state) => render_run_dir_modal(f, area, state, app.lang),
     }
 }
 
@@ -1324,4 +1694,170 @@ fn render_delete_modal(f: &mut Frame, area: Rect, name: &str, lang: Language) {
         .border_style(Style::default().fg(Color::Red));
 
     f.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+// 渲染“选择启动工作目录”弹窗：包含路径输入行、最近使用目录（最多 4 行）与可滚动子目录浏览器
+fn render_run_dir_modal(f: &mut Frame, area: Rect, state: &RunDirModalState, lang: Language) {
+    let modal_height = area.height.saturating_sub(2).clamp(12, 22);
+    let popup = centered_rect(82, modal_height, area);
+    f.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(lang.modal_run_dir_title(&state.account.name))
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    let mut lines: Vec<Line> = Vec::new();
+    let input_focused = state.focus == RunDirFocus::Input;
+    let input_prefix = if input_focused { "▶ " } else { "  " };
+    let input_label_style = if input_focused {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{input_prefix}{} ", lang.modal_run_dir_input_label()),
+            input_label_style,
+        ),
+        Span::raw(state.input.clone()),
+        Span::raw(if input_focused && !state.picking_native {
+            "_"
+        } else {
+            ""
+        }),
+    ]));
+
+    // 最近使用列表（若有，展示最多 4 行并带窗口滚动）
+    if !state.recent_dirs.is_empty() {
+        let recent_focused = state.focus == RunDirFocus::Recent;
+        let hdr_style = if recent_focused {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  {}", lang.modal_run_dir_recent_label()),
+            hdr_style,
+        )));
+
+        let max_recent = 4usize.min(state.recent_dirs.len());
+        let start = state
+            .recent_idx
+            .saturating_sub(max_recent.saturating_sub(1))
+            .min(state.recent_dirs.len().saturating_sub(max_recent));
+        for (offset, item) in state.recent_dirs[start..start + max_recent].iter().enumerate() {
+            let idx = start + offset;
+            let selected = recent_focused && idx == state.recent_idx;
+            let prefix = if selected { "  ▶ " } else { "    " };
+            let style = if selected {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            lines.push(Line::from(Span::styled(format!("{prefix}{item}"), style)));
+        }
+    }
+
+    // 浏览区域标题
+    let browse_focused = state.focus == RunDirFocus::Browse;
+    let browse_hdr_style = if browse_focused {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let browse_title = if state.showing_drives {
+        lang.modal_run_dir_drives_label().to_string()
+    } else {
+        lang.modal_run_dir_browse_label(&clean_path_display(&state.browse_dir))
+    };
+    lines.push(Line::from(Span::styled(
+        format!("  {browse_title}"),
+        browse_hdr_style,
+    )));
+
+    // 预留底部的提示行（以及可选错误行），其余高度全部用于目录浏览器滚动窗口
+    let reserved_bottom = if state.error.is_some() { 2usize } else { 1usize };
+    let browse_slots = (inner.height as usize)
+        .saturating_sub(lines.len() + reserved_bottom)
+        .max(2);
+
+    let total_browse = state.total_browse_rows();
+    if total_browse > 0 {
+        let visible = browse_slots.min(total_browse);
+        let start = state
+            .browse_idx
+            .saturating_sub(visible / 2)
+            .min(total_browse.saturating_sub(visible));
+
+        for idx in start..start + visible {
+            let selected = browse_focused && idx == state.browse_idx;
+            let prefix = if selected { "  ▶ " } else { "    " };
+
+            let (label, base_color) = if state.showing_drives {
+                let drv = state
+                    .browse_entries
+                    .get(idx)
+                    .map(|p| clean_path_display(p))
+                    .unwrap_or_default();
+                (drv, Color::Yellow)
+            } else if idx == 0 {
+                (lang.modal_run_dir_here().to_string(), Color::Green)
+            } else if idx == 1 {
+                let is_root = state.browse_dir.parent().is_none();
+                let txt = if is_root && cfg!(windows) {
+                    lang.modal_run_dir_switch_drive()
+                } else {
+                    lang.modal_run_dir_parent()
+                };
+                (txt.to_string(), Color::Yellow)
+            } else {
+                let name = state
+                    .browse_entries
+                    .get(idx - 2)
+                    .and_then(|p| p.file_name())
+                    .map(|n| format!("{}/", n.to_string_lossy()))
+                    .unwrap_or_default();
+                (name, Color::White)
+            };
+
+            let style = if selected {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(if idx == 0 && !state.showing_drives {
+                        Color::LightGreen
+                    } else {
+                        Color::White
+                    })
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(base_color)
+            };
+            lines.push(Line::from(Span::styled(format!("{prefix}{label}"), style)));
+        }
+    }
+
+    lines.push(Line::from(Span::styled(
+        format!("  {}", lang.modal_run_dir_hint()),
+        Style::default().fg(Color::DarkGray),
+    )));
+    if let Some(err) = &state.error {
+        lines.push(Line::from(Span::styled(
+            format!("  {}{err}", lang.detail_error()),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

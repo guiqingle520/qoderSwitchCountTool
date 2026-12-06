@@ -598,6 +598,92 @@ impl Language {
             }
         }
     }
+
+    // === 启动 qodercli 工作目录选择弹窗文案 ===
+
+    pub fn modal_run_dir_title(self, account_name: &str) -> String {
+        match self {
+            Language::Zh => format!(" 选择启动目录 - {account_name} "),
+            Language::En => format!(" Select Working Directory - {account_name} "),
+        }
+    }
+
+    pub fn modal_run_dir_input_label(self) -> &'static str {
+        match self {
+            Language::Zh => "路径:",
+            Language::En => "Path:",
+        }
+    }
+
+    pub fn modal_run_dir_recent_label(self) -> &'static str {
+        match self {
+            Language::Zh => "最近使用:",
+            Language::En => "Recent:",
+        }
+    }
+
+    pub fn modal_run_dir_browse_label(self, dir: &str) -> String {
+        match self {
+            Language::Zh => format!("浏览目录 ({dir}):"),
+            Language::En => format!("Browse ({dir}):"),
+        }
+    }
+
+    pub fn modal_run_dir_drives_label(self) -> &'static str {
+        match self {
+            Language::Zh => "浏览磁盘:",
+            Language::En => "Drives:",
+        }
+    }
+
+    pub fn modal_run_dir_here(self) -> &'static str {
+        match self {
+            Language::Zh => ". (在此目录启动 qodercli)",
+            Language::En => ". (Launch qodercli here)",
+        }
+    }
+
+    pub fn modal_run_dir_parent(self) -> &'static str {
+        match self {
+            Language::Zh => ".. (返回上级目录)",
+            Language::En => ".. (Parent directory)",
+        }
+    }
+
+    pub fn modal_run_dir_switch_drive(self) -> &'static str {
+        match self {
+            Language::Zh => ".. (切换磁盘)",
+            Language::En => ".. (Switch drive)",
+        }
+    }
+
+    pub fn modal_run_dir_hint(self) -> &'static str {
+        match self {
+            Language::Zh => "Enter 启动/进入 · Tab 切换区域 · Ctrl+O 系统选择器 · ←/Backspace 上级 · Ctrl+U 清空 · Esc 取消",
+            Language::En => "Enter Launch/Open · Tab Switch pane · Ctrl+O System picker · ←/Backspace Up · Ctrl+U Clear · Esc Cancel",
+        }
+    }
+
+    pub fn picker_prompt(self) -> &'static str {
+        match self {
+            Language::Zh => "请选择启动 qodercli 的工作目录",
+            Language::En => "Select working directory to launch qodercli",
+        }
+    }
+
+    pub fn modal_run_dir_picking(self) -> &'static str {
+        match self {
+            Language::Zh => "正在打开系统文件夹选择器...",
+            Language::En => "Opening system folder picker...",
+        }
+    }
+
+    pub fn modal_run_dir_pick_cancelled(self) -> &'static str {
+        match self {
+            Language::Zh => "已取消系统文件夹选择",
+            Language::En => "Folder selection cancelled",
+        }
+    }
 }
 
 #[cfg(test)]

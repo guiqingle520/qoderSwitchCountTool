@@ -95,7 +95,7 @@ Global option: `--lang <zh|en>` (overrides UI language for the current invocatio
 | `qsw use [NAME]` | `switch` | `--best` | Set Windows User `QODER_PERSONAL_ACCESS_TOKEN` |
 | `qsw auto` | — | — | Shortcut for `qsw use --best` |
 | `qsw clear` | `logout` | — | Clear User PAT and revert to `~/.qoder` browser auth |
-| `qsw run [NAME]` | — | `--best`, `--browser`, `-- <ARGS>...` | Run `qodercli` once with scoped auth without altering global env |
+| `qsw run [NAME]` | — | `--best`, `--browser`, `-d/--dir <DIR>`, `--pick`, `-- <ARGS>...` | Run `qodercli` once in the chosen directory without altering global env |
 | `qsw env [NAME]` | — | `--clear`, `--shell <powershell\|cmd\|bash>` | Print shell snippet to set/unset PAT in current shell |
 | `qsw init <SHELL>` | — | `--install`, `--profile-path <PATH>` | Print shell wrapper or install into PowerShell `$PROFILE` |
 | `qsw status` | `current` | `--verify-cli`, `--json` | Show active auth source and env sync status |
@@ -149,7 +149,7 @@ eval "$(qsw env --clear --shell bash)"
 | --- | --- |
 | `↑` / `↓` or `k` / `j` | Move selection up/down |
 | `Enter` | Switch global User PAT to selected account |
-| `x` | Exit TUI and launch `qodercli` with selected account |
+| `x` | Open working directory picker (path input, recent history, directory browser, and `Ctrl+O` native folder dialog) and launch `qodercli` |
 | `b` | Switch to healthy account with highest remaining credits |
 | `r` | Refresh all accounts concurrently |
 | `a` | Add account (`Tab` next field, `←`/`→`/`Space` cycle region, `Enter` save) |
