@@ -27,10 +27,11 @@
 
 ## Features
 
-- **Multi-Region Concurrent Queries**: Fetches plan credits, add-on credits, org resource packages, and expiration timestamps concurrently across Global and CN endpoints, caching auto-detected regions.
+- **Multi-Region Concurrent Queries**: Fetches plan credits, add-on credits, org resource packages, and expiration timestamps concurrently across Global and CN endpoints, caching auto-detected regions. Batch refreshes are capped at 6 in-flight requests to avoid server-side rate limiting.
 - **CLI & Interactive TUI**: Renders colorized tables or masked JSON via `qsw ls`, plus a full-screen TUI with real-time Chinese/English switching.
 - **Flexible Switching & Isolated Runs**: Supports persistent Windows User environment updates, PowerShell/Bash/CMD shell snippets, and scoped `qsw run` invocations without altering global env.
 - **Safe Import & Diagnostics**: Supports masked terminal key entry, multi-format batch imports, and redacted endpoint diagnostics via `qsw status` and `qsw doctor --raw`.
+- **Local Key Encryption**: On Windows, PATs in `accounts.json` are transparently encrypted with DPAPI before hitting disk, with smooth migration from legacy plaintext configs; writes are always atomic.
 - **Online Update Check & Self-Update**: Checks GitHub Releases and performs SHA256-verified in-place binary upgrades.
 
 ## Installation
@@ -86,22 +87,38 @@ Global option: `--lang <zh|en>` (overrides UI language for the current invocatio
 | Command | Alias | Common Options | Description |
 | --- | --- | --- | --- |
 | `qsw` / `qsw tui` | — | — | Launch the interactive TUI dashboard (default) |
-| `qsw ls` | `list` | `--json`, `--no-refresh`, `--sort <remaining\|name\|usage\|region>` | List accounts and query credit balances |
+| `qsw ls` | `list` | `--json`, `--no-refresh`, `--sort <remaining\|name\|usage\|region>`, `--region <all\|global\|cn>` | List accounts and query credit balances (`--region` filters by region scope) |
 | `qsw add [NAME]` | — | `--key <KEY\|->`, `--region <auto\|global\|cn>`, `--base-url`, `--note`, `--no-verify`, `--force` | Add a new account (omit `--key` for masked prompt) |
 | `qsw import <FILE>` | — | `--region <auto\|global\|cn>`, `--no-verify`, `--force` | Batch import accounts from text or JSON |
 | `qsw edit <NAME>` | — | `--key`, `--region`, `--base-url`, `--clear-base-url`, `--note` | Edit an existing account |
 | `qsw rename <OLD> <NEW>` | — | — | Rename an account alias |
 | `qsw rm <NAME>` | `remove`, `del` | — | Remove a saved account |
-| `qsw use [NAME]` | `switch` | `--best` | Set Windows User `QODER_PERSONAL_ACCESS_TOKEN` |
-| `qsw auto` | — | — | Shortcut for `qsw use --best` |
-| `qsw clear` | `logout` | — | Clear User PAT and revert to `~/.qoder` browser auth |
-| `qsw run [NAME]` | — | `--best`, `--browser`, `-d/--dir <DIR>`, `--pick`, `-- <ARGS>...` | Run `qodercli` once in the chosen directory without altering global env |
-| `qsw env [NAME]` | — | `--clear`, `--shell <powershell\|cmd\|bash>` | Print shell snippet to set/unset PAT in current shell |
+| `qsw use [NAME]` | `switch` | `--best`, `--region <all\|global\|cn>` | Set Windows User `QODER_PERSONAL_ACCESS_TOKEN`; with `--best`, pick within the `--region` scope |
+| `qsw auto` | — | `--region <all\|global\|cn>` | Shortcut for `qsw use --best` (`--region` restricts the picking scope) |
+| `qsw clear` | `logout` | `--region <all\|global\|cn>` | Clear User PAT (default `all` clears both Global/CN) and revert to `~/.qoder` / `~/.qoder-cn` browser auth |
+| `qsw run [NAME]` | — | `--best`, `--browser`, `--region <auto\|global\|cn>`, `-d/--dir <DIR>`, `--pick`, `-- <ARGS>...` | Run `qodercli` (Global) or `qoderclicn` (CN) once in the chosen directory without altering global env |
+| `qsw env [NAME]` | — | `--clear`, `--region <all\|global\|cn>`, `--shell <powershell\|cmd\|bash>` | Print shell snippet to set/unset the region-matched PAT in current shell |
 | `qsw init <SHELL>` | — | `--install`, `--profile-path <PATH>` | Print shell wrapper or install into PowerShell `$PROFILE` |
 | `qsw status` | `current` | `--verify-cli`, `--json` | Show active auth source and env sync status |
 | `qsw doctor [NAME]` | — | `--raw` | Diagnose `qodercli`, API reachability, and redacted payloads |
 | `qsw lang [zh\|en]` | — | — | Show or persist default UI language |
 | `qsw update` | `upgrade` | `--check`, `--version <TAG>`, `--force` | Check for updates or self-update from GitHub Releases |
+
+### Region arguments: `Region` vs `RegionScope`
+
+`qsw` separates two region semantics so `--region auto` is no longer overloaded:
+
+- **Account region (`Region`: `auto` / `global` / `cn`)** — used by `qsw add` / `import` / `edit` / `run`; describes which region a single account belongs to. `auto` means probe over the network.
+- **Scope filter (`RegionScope`: `all` / `global` / `cn`)** — used by `qsw ls` / `use` / `auto` / `clear` / `env`; describes which regions an operation covers. `all` means no restriction. **`auto` is still accepted as a backward-compatible alias for `all`.**
+
+```powershell
+# Show China accounts only
+qsw ls --region cn
+
+# Pick the healthy account with the highest remaining credits among Global accounts only
+qsw auto --region global
+qsw use --best --region cn
+```
 
 `qsw import` supports the following formats (text files ignore `#` and `//` comment lines):
 
@@ -114,7 +131,7 @@ Global option: `--lang <zh|en>` (overrides UI language for the current invocatio
 
 ### Windows PowerShell
 
-Install the auto-sync wrapper block into `$PROFILE` (idempotent) so `$env:QODER_PERSONAL_ACCESS_TOKEN` updates immediately in the current shell after `qsw use` / `qsw auto` / `qsw clear` or switching inside the TUI:
+Install the auto-sync wrapper block into `$PROFILE` (idempotent) so `$env:QODER_PERSONAL_ACCESS_TOKEN` (Global `qodercli`) and `$env:QODERCN_PERSONAL_ACCESS_TOKEN` (China `qoderclicn`) update immediately in the current shell after `qsw use` / `qsw auto` / `qsw clear` or switching inside the TUI:
 
 ```powershell
 qsw init powershell --install
@@ -147,15 +164,17 @@ eval "$(qsw env --clear --shell bash)"
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` or `k` / `j` | Move selection up/down |
-| `Enter` | Switch global User PAT to selected account |
-| `x` | Open working directory picker (path input, recent history, directory browser, and `Ctrl+O` native folder dialog) and launch `qodercli` |
-| `b` | Switch to healthy account with highest remaining credits |
+| `Tab` / `←` / `→` / `1` / `2` | Switch between **Qoder (Global)** and **Qoder CN (China)** region tabs |
+| `↑` / `↓` or `k` / `j` | Move selection up/down in the active tab |
+| `Enter` | Switch the active region's User PAT to selected account |
+| `x` | Open working directory picker (path input, recent history, directory browser, and `Ctrl+O` native folder dialog) and launch `qodercli` or `qoderclicn` for the account |
+| `Ctrl+V` / mouse paste | Paste into the Add Account and Working Directory modal inputs. In the directory modal, pasting **replaces** the whole input (no need to press `Ctrl+U` first), strips newlines and surrounding quotes (compatible with Windows Explorer "Copy as path"), and refreshes the directory browser below when the result is a valid directory. In the add-account modal, newlines are filtered and leading/trailing whitespace is trimmed |
+| `b` | Switch to healthy account with highest remaining credits in the active tab |
 | `r` | Refresh all accounts concurrently |
-| `a` | Add account (`Tab` next field, `←`/`→`/`Space` cycle region, `Enter` save) |
+| `a` | Add account (defaults to active tab's region; `Tab` next field, `←`/`→`/`Space` cycle region, `Enter` save) |
 | `d` / `Delete` | Remove selected account (with confirmation) |
 | `s` | Cycle sort order (Remaining / Name / Usage % / Region) |
-| `c` | Clear global User PAT |
+| `c` | Clear User PAT for the active tab (`QODER_PERSONAL_ACCESS_TOKEN` or `QODERCN_PERSONAL_ACCESS_TOKEN`) |
 | `u` | Check for updates or self-update immediately |
 | `l` | Toggle Simplified Chinese / English UI and save |
 | `q` / `Esc` / `Ctrl+C` | Quit TUI |
@@ -182,9 +201,21 @@ Local state is stored under `qoder-switch/` in the OS config directory (overrida
 - `accounts.json`: Saved accounts, cached quota/profile data, and settings (`0600` permissions on Unix).
 - `update-check.json`: Cached latest GitHub release check metadata.
 
+### Local key encryption (Windows DPAPI)
+
+On Windows, PAT keys persisted into `accounts.json` are transparently encrypted with system DPAPI (`CryptProtectData` / `CryptUnprotectData`) and stored as `dpapi:v1:<base64>`:
+
+- **Transparent**: encryption/decryption only happens when reading or writing the config file; in-memory keys and all CLI / TUI output stay plaintext, with no extra unlock step.
+- **Bound to the current user**: DPAPI ciphertext can only be decrypted by the same Windows user on the same machine, so copying `accounts.json` to another account does not expose the keys.
+- **Smooth migration**: legacy plaintext `accounts.json` files load as-is and are upgraded to the encrypted format on the next save.
+- **Non-Windows platforms** perform no DPAPI encryption and continue to rely on `0600` file permissions to protect plaintext keys.
+
+Writes use a "unique temp file (name embeds PID + nanosecond timestamp + monotonic counter) + atomic replace" strategy: Windows uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` while other platforms use `fs::rename`, so an interrupted or concurrent multi-process write never corrupts the existing config file.
+
 | Variable | Description |
 | --- | --- |
-| `QODER_PERSONAL_ACCESS_TOKEN` | PAT read by Qoder CLI (process env takes precedence over User env) |
+| `QODER_PERSONAL_ACCESS_TOKEN` | PAT read by Global Qoder CLI (`qodercli`; process env takes precedence over User env) |
+| `QODERCN_PERSONAL_ACCESS_TOKEN` | PAT read by China Qoder CLI (`qoderclicn`; process env takes precedence over User env) |
 | `QSW_CONFIG_DIR` | Override directory for `accounts.json` and `update-check.json` |
 | `QSW_LANG` | Override UI language (`zh` / `en`) |
 | `QSW_NO_UPDATE_CHECK` | Set to `1` / `true` / `yes` to disable automatic background update checks |

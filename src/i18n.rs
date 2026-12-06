@@ -2,10 +2,24 @@
 //!
 //! 统一维护 CLI 表格输出与 TUI 交互面板的简体中文 / 英文文案。
 
+use std::sync::OnceLock;
+
 use clap::ValueEnum;
+use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Region, SortBy};
+use crate::env_switch::{ENV_CN_TOKEN_KEY, ENV_TOKEN_KEY};
+use crate::models::{Region, RegionScope, SortBy};
+
+// 由 CLI 入口在解析完 `--lang` 后写入的进程内语言覆盖（优先级高于 `QSW_LANG`）
+static FORCED_LANG: OnceLock<Language> = OnceLock::new();
+
+fn cli_bin_basename(cli_bin: &str) -> &str {
+    std::path::Path::new(cli_bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(cli_bin)
+}
 
 /// CLI 输出与 TUI 面板支持的界面语言。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
@@ -54,6 +68,27 @@ impl Language {
             "zh" | "zh-cn" | "cn" | "chinese" => Some(Language::Zh),
             "en" | "en-us" | "english" => Some(Language::En),
             _ => None,
+        }
+    }
+
+    /// 返回当前生效的界面语言，用于无法从调用链传入 `lang` 的底层模块（如 `store`）。
+    ///
+    /// 优先级与 CLI 入口保持一致：`--lang`（由入口写入的全局覆盖）> `QSW_LANG` > 默认值。
+    /// 这样配置文件读取与账号 CRUD 的报错文案才会跟随用户实际选择的语言，
+    /// 而不是被硬编码成中文或英文。
+    pub fn effective() -> Self {
+        if let Some(forced) = FORCED_LANG.get() {
+            return *forced;
+        }
+        Self::from_env().unwrap_or_default()
+    }
+
+    /// 由 CLI 入口在解析完 `--lang` 后调用，把显式语言选择注入全局覆盖。
+    ///
+    /// 仅在本次进程内生效，不写配置文件。未指定时保持 `effective()` 回退到 `QSW_LANG`。
+    pub fn set_forced(lang: Option<Language>) {
+        if let Some(l) = lang {
+            let _ = FORCED_LANG.set(l);
         }
     }
 
@@ -181,10 +216,55 @@ impl Language {
         }
     }
 
-    pub fn tui_accounts_title(self, count: usize) -> String {
+    pub fn tui_tabs_title(self) -> &'static str {
         match self {
-            Language::Zh => format!(" 账号列表 ({count}) "),
-            Language::En => format!(" Accounts ({count}) "),
+            Language::Zh => " 区域页签 (Tab / ←→ / 1-2 切换) ",
+            Language::En => " Region Tabs (Tab / ←→ / 1-2) ",
+        }
+    }
+
+    pub fn tui_tab_name(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::China) => "Qoder CN (国内版)",
+            (Language::Zh, _) => "Qoder (国际版)",
+            (Language::En, Region::China) => "Qoder CN",
+            (Language::En, _) => "Qoder Global",
+        }
+    }
+
+    pub fn tui_empty_tab_table(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::China) => {
+                "当前页签暂无 Qoder CN 账号 — 按 'a' 新增国内版账号，或按 Tab / ← 切至 Qoder 国际版。"
+            }
+            (Language::Zh, _) => {
+                "当前页签暂无 Qoder 国际版账号 — 按 'a' 新增国际版账号，或按 Tab / → 切至 Qoder CN 国内版。"
+            }
+            (Language::En, Region::China) => {
+                "No Qoder CN accounts yet — press 'a' to add one, or Tab / ← to switch to Qoder Global."
+            }
+            (Language::En, _) => {
+                "No Qoder Global accounts yet — press 'a' to add one, or Tab / → to switch to Qoder CN."
+            }
+        }
+    }
+
+    pub fn tui_accounts_title(self, region: Region, count: usize, cli_bin: &str) -> String {
+        let bin_name = cli_bin_basename(cli_bin);
+        let env_key = region.env_token_key();
+        match (self, region) {
+            (Language::Zh, Region::China) => {
+                format!(" Qoder CN 国内版账号 ({count}) · {bin_name} · {env_key} ")
+            }
+            (Language::Zh, _) => {
+                format!(" Qoder 国际版账号 ({count}) · {bin_name} · {env_key} ")
+            }
+            (Language::En, Region::China) => {
+                format!(" Qoder CN Accounts ({count}) · {bin_name} · {env_key} ")
+            }
+            (Language::En, _) => {
+                format!(" Qoder Global Accounts ({count}) · {bin_name} · {env_key} ")
+            }
         }
     }
 
@@ -258,19 +338,31 @@ impl Language {
         }
     }
 
-    pub fn local_browser_label(self) -> &'static str {
-        match self {
-            Language::Zh => "本地浏览器 (~/.qoder)",
-            Language::En => "Local Browser (~/.qoder)",
+    pub fn local_browser_label(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::China) => "本地浏览器 (~/.qoder-cn)",
+            (Language::Zh, _) => "本地浏览器 (~/.qoder)",
+            (Language::En, Region::China) => "Local Browser (~/.qoder-cn)",
+            (Language::En, _) => "Local Browser (~/.qoder)",
         }
     }
 
     // === TUI 选中账号详情面板字段文案 ===
 
-    pub fn tui_no_selected(self) -> &'static str {
-        match self {
-            Language::Zh => "未选中账号，按 'a' 新增 Qoder PAT 密钥。",
-            Language::En => "No account selected. Press 'a' to add a Qoder PAT key.",
+    pub fn tui_no_selected(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::China) => {
+                "当前页签未选中账号，按 'a' 新增 Qoder CN 密钥，或按 Tab 切换页签。"
+            }
+            (Language::Zh, _) => {
+                "当前页签未选中账号，按 'a' 新增 Qoder 国际版密钥，或按 Tab 切换页签。"
+            }
+            (Language::En, Region::China) => {
+                "No Qoder CN account selected. Press 'a' to add one or Tab to switch tabs."
+            }
+            (Language::En, _) => {
+                "No Qoder Global account selected. Press 'a' to add one or Tab to switch tabs."
+            }
         }
     }
 
@@ -381,10 +473,15 @@ impl Language {
         }
     }
 
-    pub fn tui_hotkeys(self) -> &'static str {
+    pub fn tui_hotkeys(self, cli_bin: &str) -> String {
+        let bin_name = cli_bin_basename(cli_bin);
         match self {
-            Language::Zh => " ↑↓/jk 移动 · Enter 切换 · x 启动 qodercli · b 最多积分 · r 刷新 · a 新增 · d 删除 · s 排序 · c 清除 · u 更新 · l 中/EN · q 退出",
-            Language::En => " ↑↓/jk Move · Enter Switch · x Run qodercli · b Best · r Refresh · a Add · d Del · s Sort · c Clear · u Update · l 中/EN · q Quit",
+            Language::Zh => format!(
+                " Tab/←→ 切页签 · ↑↓ 移动 · Enter 切换 · x 启动 {bin_name} · b 最多积分 · r 刷新 · a 新增 · d 删除 · s 排序 · c 清除 · u 更新 · l 中/EN · q 退出"
+            ),
+            Language::En => format!(
+                " Tab/←→ Tabs · ↑↓ Move · Enter Switch · x Run {bin_name} · b Best · r Refresh · a Add · d Del · s Sort · c Clear · u Update · l 中/EN · q Quit"
+            ),
         }
     }
 
@@ -469,43 +566,78 @@ impl Language {
         }
     }
 
-    pub fn toast_switched(self, name: &str, has_process_override: bool) -> String {
+    pub fn toast_switched(
+        self,
+        name: &str,
+        env_key: &str,
+        has_process_override: bool,
+    ) -> String {
         match (self, has_process_override) {
             (Language::Zh, true) => {
-                format!("已切换全局密钥至 '{name}'（注意：当前终端存在进程环境变量覆盖）")
+                format!("已将 {env_key} 切换至 '{name}'（注意：当前终端存在同区域进程环境变量覆盖）")
             }
             (Language::Zh, false) => {
-                format!("已切换全局密钥至 '{name}'（User 环境变量已更新；新终端或 qsw init 自动同步）")
+                format!("已将 {env_key} 切换至 '{name}'（User 环境变量已更新；新终端或 qsw init 自动同步）")
             }
             (Language::En, true) => {
-                format!("Switched global Qoder key to '{name}' (note: current shell has a process override)")
+                format!("Switched {env_key} to '{name}' (note: current shell has a process override)")
             }
             (Language::En, false) => {
-                format!("Switched global Qoder key to '{name}' (User env updated; new shells or qsw init auto-sync)")
+                format!("Switched {env_key} to '{name}' (User env updated; new shells or qsw init auto-sync)")
             }
         }
     }
 
-    pub fn toast_switched_best(self, name: &str, rem: &str) -> String {
+    pub fn toast_switched_best(self, name: &str, env_key: &str, rem: &str) -> String {
         match self {
-            Language::Zh => format!("已切换至剩余积分最多账号 '{name}'（剩余 {rem} 积分）"),
+            Language::Zh => {
+                format!("已将 {env_key} 切换至本页签最多积分账号 '{name}'（剩余 {rem} 积分）")
+            }
             Language::En => {
-                format!("Switched to best account '{name}' ({rem} credits remaining)")
+                format!("Switched {env_key} to best account '{name}' in this tab ({rem} credits remaining)")
             }
         }
     }
 
-    pub fn toast_no_best(self) -> &'static str {
-        match self {
-            Language::Zh => "未找到健康且未超额的可用账号。",
-            Language::En => "No healthy non-exceeded account with quota data found.",
+    pub fn toast_no_best(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::China) => "当前 Qoder CN 页签未找到健康且未超额的可用账号。",
+            (Language::Zh, _) => "当前 Qoder 国际版页签未找到健康且未超额的可用账号。",
+            (Language::En, Region::China) => {
+                "No healthy non-exceeded Qoder CN account with quota data found."
+            }
+            (Language::En, _) => {
+                "No healthy non-exceeded Qoder Global account with quota data found."
+            }
         }
     }
 
-    pub fn toast_cleared(self) -> &'static str {
+    /// 账号区域尚未探测完成时阻止切换的提示（避免把 CN 账号误写入国际版变量）。
+    pub fn toast_region_unresolved(self, name: &str) -> String {
         match self {
-            Language::Zh => "已清除 User 级 QODER_PERSONAL_ACCESS_TOKEN（恢复本地浏览器登录）",
-            Language::En => "Cleared User QODER_PERSONAL_ACCESS_TOKEN (using local browser auth)",
+            Language::Zh => format!(
+                "账号 '{name}' 的区域尚未探测完成，已触发刷新；请待探测结束后再切换（避免写入错误的区域变量）"
+            ),
+            Language::En => format!(
+                "Region of account '{name}' is not resolved yet — refresh triggered; switch again once detection finishes to avoid writing the wrong region variable"
+            ),
+        }
+    }
+
+    pub fn toast_cleared(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::China) => {
+                "已清除 QODERCN_PERSONAL_ACCESS_TOKEN（qoderclicn 恢复 ~/.qoder-cn 浏览器登录）"
+            }
+            (Language::Zh, _) => {
+                "已清除 QODER_PERSONAL_ACCESS_TOKEN（qodercli 恢复 ~/.qoder 浏览器登录）"
+            }
+            (Language::En, Region::China) => {
+                "Cleared QODERCN_PERSONAL_ACCESS_TOKEN (qoderclicn using ~/.qoder-cn browser auth)"
+            }
+            (Language::En, _) => {
+                "Cleared QODER_PERSONAL_ACCESS_TOKEN (qodercli using ~/.qoder browser auth)"
+            }
         }
     }
 
@@ -601,10 +733,11 @@ impl Language {
 
     // === 启动 qodercli 工作目录选择弹窗文案 ===
 
-    pub fn modal_run_dir_title(self, account_name: &str) -> String {
+    pub fn modal_run_dir_title(self, account_name: &str, cli_bin: &str) -> String {
+        let bin_name = cli_bin_basename(cli_bin);
         match self {
-            Language::Zh => format!(" 选择启动目录 - {account_name} "),
-            Language::En => format!(" Select Working Directory - {account_name} "),
+            Language::Zh => format!(" 选择启动目录 - {account_name} [{bin_name}] "),
+            Language::En => format!(" Select Working Directory - {account_name} [{bin_name}] "),
         }
     }
 
@@ -636,10 +769,11 @@ impl Language {
         }
     }
 
-    pub fn modal_run_dir_here(self) -> &'static str {
+    pub fn modal_run_dir_here(self, cli_bin: &str) -> String {
+        let bin_name = cli_bin_basename(cli_bin);
         match self {
-            Language::Zh => ". (在此目录启动 qodercli)",
-            Language::En => ". (Launch qodercli here)",
+            Language::Zh => format!(". (在此目录启动 {bin_name})"),
+            Language::En => format!(". (Launch {bin_name} here)"),
         }
     }
 
@@ -682,6 +816,889 @@ impl Language {
         match self {
             Language::Zh => "已取消系统文件夹选择",
             Language::En => "Folder selection cancelled",
+        }
+    }
+
+    // === CLI 子命令输出与错误提示文案 ===
+
+    /// TUI 退出后以指定账号在目标目录启动 CLI 的提示。
+    pub fn cli_launching_account(self, cli_bin: &str, name: &str, dir: &str) -> String {
+        match self {
+            Language::Zh => format!("正在目录 {dir} 中以账号 '{name}' 启动 {cli_bin}..."),
+            Language::En => format!("Launching {cli_bin} with account '{name}' in {dir}..."),
+        }
+    }
+
+    /// `qsw run --best` 在指定目录启动最优账号的提示。
+    pub fn cli_launching_best_in_dir(
+        self,
+        cli_bin: &str,
+        name: &str,
+        credits: &str,
+        dir: &str,
+    ) -> String {
+        match self {
+            Language::Zh => format!(
+                "正在目录 {dir} 中以剩余积分最多账号 '{name}'（{credits} 积分）启动 {cli_bin}..."
+            ),
+            Language::En => format!(
+                "Launching {cli_bin} with best account '{name}' ({credits} credits remaining) in {dir}..."
+            ),
+        }
+    }
+
+    /// `qsw run --best` 不带工作目录时启动最优账号的提示。
+    pub fn cli_launching_best(self, cli_bin: &str, name: &str, credits: &str) -> String {
+        match self {
+            Language::Zh => format!(
+                "正在以剩余积分最多账号 '{name}'（{credits} 积分）启动 {cli_bin}..."
+            ),
+            Language::En => format!(
+                "Launching {cli_bin} with best account '{name}' ({credits} credits remaining)..."
+            ),
+        }
+    }
+
+    /// `qsw run --browser` 在指定目录以本地浏览器登录启动的提示。
+    pub fn cli_launching_browser_in_dir(self, cli_bin: &str, dir: &str) -> String {
+        match self {
+            Language::Zh => format!("正在目录 {dir} 中以本地浏览器登录启动 {cli_bin}..."),
+            Language::En => format!("Launching {cli_bin} with local browser auth in {dir}..."),
+        }
+    }
+
+    /// 用户取消系统目录选择、未启动 CLI 的提示。
+    pub fn cli_picker_cancelled(self) -> &'static str {
+        match self {
+            Language::Zh => "已取消目录选择，未启动 CLI。",
+            Language::En => "Folder selection cancelled; CLI not launched.",
+        }
+    }
+
+    /// `qsw ls` 无任何账号时的引导文案。
+    pub fn cli_ls_no_accounts(self) -> &'static str {
+        match self {
+            Language::Zh => {
+                "暂未配置任何 Qoder 账号。\n添加账号: qsw add <别名> --key <PAT>\n批量导入: qsw import keys.txt"
+            }
+            Language::En => {
+                "No Qoder accounts configured yet.\nAdd one with: qsw add <name> --key <PAT>\nOr import a file: qsw import keys.txt"
+            }
+        }
+    }
+
+    /// `qsw ls --region` 过滤后无匹配账号的提示。
+    pub fn cli_ls_no_accounts_in_scope(self, scope: RegionScope) -> String {
+        let tag = scope.short_tag();
+        match self {
+            Language::Zh => format!(
+                "范围 [{tag}] 内暂无 Qoder 账号。\n添加账号: qsw add <别名> --key <PAT> --region <auto|global|cn>"
+            ),
+            Language::En => format!(
+                "No Qoder accounts in scope [{tag}].\nAdd one with: qsw add <name> --key <PAT> --region <auto|global|cn>"
+            ),
+        }
+    }
+
+    /// `qsw rm` 成功移除账号的提示。
+    pub fn cli_removed_account(self, name: &str, masked_key: &str) -> String {
+        match self {
+            Language::Zh => format!("已移除账号 '{name}'（{masked_key}）。"),
+            Language::En => format!("Removed account '{name}' ({masked_key})."),
+        }
+    }
+
+    /// `qsw rename` 成功重命名账号的提示。
+    pub fn cli_renamed_account(self, old: &str, new: &str) -> String {
+        match self {
+            Language::Zh => format!("已将账号 '{old}' 重命名为 '{new}'。"),
+            Language::En => format!("Renamed account '{old}' -> '{new}'."),
+        }
+    }
+
+    /// `qsw add` 成功保存账号的提示。
+    pub fn cli_saved_account(
+        self,
+        name: &str,
+        masked_key: &str,
+        region_tag: &str,
+        remaining: &str,
+    ) -> String {
+        match self {
+            Language::Zh => format!("已保存账号 '{name}'（{masked_key}）[{region_tag}]{remaining}"),
+            Language::En => format!("Saved account '{name}' ({masked_key}) [{region_tag}]{remaining}"),
+        }
+    }
+
+    /// 账号剩余积分附加片段（无缓存额度时为空串）。
+    pub fn cli_remaining_suffix(self, credits: &str) -> String {
+        match self {
+            Language::Zh => format!(" | 剩余: {credits} 积分"),
+            Language::En => format!(" | Remaining: {credits} credits"),
+        }
+    }
+
+    /// `qsw edit` 成功更新账号的提示。
+    pub fn cli_updated_account(self, name: &str) -> String {
+        match self {
+            Language::Zh => format!("已更新账号 '{name}'。"),
+            Language::En => format!("Updated account '{name}'."),
+        }
+    }
+
+    /// `qsw import` 文件中无可解析条目的提示。
+    pub fn cli_import_no_entries(self, file: &str) -> String {
+        match self {
+            Language::Zh => format!("{file} 中未找到任何可导入条目"),
+            Language::En => format!("No entries found in {file}"),
+        }
+    }
+
+    /// `qsw import` 预校验阶段跳过某条目的提示。
+    pub fn cli_import_skip_entry(self, name: &str, err: &str) -> String {
+        match self {
+            Language::Zh => format!("跳过 '{name}'：{err}"),
+            Language::En => format!("Skip '{name}': {err}"),
+        }
+    }
+
+    /// `qsw import` 校验后无任何有效条目的错误。
+    pub fn cli_import_nothing_valid(self) -> &'static str {
+        match self {
+            Language::Zh => "没有可导入的有效新条目。",
+            Language::En => "No new valid entries to import.",
+        }
+    }
+
+    /// `qsw import` 单条导入成功的提示。
+    pub fn cli_import_ok_entry(
+        self,
+        name: &str,
+        region_tag: &str,
+        credits: &str,
+    ) -> String {
+        match self {
+            Language::Zh => format!("  {} {name} [{region_tag}]（剩余 {credits} 积分）", "OK".green().bold()),
+            Language::En => format!(
+                "  {} {name} [{region_tag}] ({credits} credits remaining)",
+                "OK".green().bold()
+            ),
+        }
+    }
+
+    /// `qsw import` 单条导入失败的提示。
+    pub fn cli_import_fail_entry(self, name: &str, err: &str) -> String {
+        match self {
+            Language::Zh => format!("  {} {name}（{err}）", "FAIL".red().bold()),
+            Language::En => format!("  {} {name} ({err})", "FAIL".red().bold()),
+        }
+    }
+
+    /// `qsw import` 最终汇总提示。
+    pub fn cli_import_summary(self, imported: usize, failed: usize) -> String {
+        match self {
+            Language::Zh => format!("已导入 {imported} 个账号，失败/跳过 {failed} 个。"),
+            Language::En => format!("Imported {imported} account(s), failed/skipped {failed}."),
+        }
+    }
+
+    /// `qsw use` / `qsw auto` 切换 User 级环境变量成功的提示。
+    pub fn cli_switched_token(
+        self,
+        env_key: &str,
+        region_tag: &str,
+        name: &str,
+        masked_key: &str,
+        extra: &str,
+    ) -> String {
+        match self {
+            Language::Zh => format!(
+                "已将 User 级 {env_key} [{region_tag}] 切换至 '{name}'（{masked_key}）{extra}"
+            ),
+            Language::En => format!(
+                "Switched global User {env_key} [{region_tag}] -> '{name}' ({masked_key}){extra}"
+            ),
+        }
+    }
+
+    /// 切换最优账号时附带的剩余积分片段。
+    pub fn cli_best_remaining_suffix(self, credits: &str) -> String {
+        match self {
+            Language::Zh => format!("（剩余 {credits} 积分）"),
+            Language::En => format!(" ({} credits remaining)", credits),
+        }
+    }
+
+    /// 提示用户在当前 PowerShell 会话立即生效。
+    pub fn cli_apply_in_current_shell(self, snippet: &str) -> String {
+        match self {
+            Language::Zh => format!("提示: 若要在当前 PowerShell 会话立即生效，请执行:\n  {snippet}"),
+            Language::En => format!(
+                "Tip: to apply in the current PowerShell session right now, run:\n  {snippet}"
+            ),
+        }
+    }
+
+    /// 提示安装 PowerShell 自动同步包装函数。
+    pub fn cli_install_autosync_hint(self) -> &'static str {
+        match self {
+            Language::Zh => "或执行一次安装自动同步: qsw init powershell --install",
+            Language::En => "Or install auto-sync once via: qsw init powershell --install",
+        }
+    }
+
+    /// `qsw use` 未指定账号且未传 `--best` 的错误。
+    pub fn cli_err_use_needs_target(self) -> &'static str {
+        match self {
+            Language::Zh => "请指定账号别名或传入 `--best`（或使用 `qsw auto`）。",
+            Language::En => "Specify an account name or pass `--best` (or use `qsw auto`).",
+        }
+    }
+
+    /// `qsw run` 未指定账号、`--best` 与 `--browser` 的错误。
+    pub fn cli_err_run_needs_target(self) -> &'static str {
+        match self {
+            Language::Zh => "请指定账号别名、`--best` 或 `--browser`。",
+            Language::En => "Specify an account name, `--best`, or `--browser`.",
+        }
+    }
+
+    /// 尚无任何账号配置的错误。
+    pub fn cli_err_no_accounts_configured(self) -> &'static str {
+        match self {
+            Language::Zh => "尚未配置任何账号，请先执行 `qsw add`。",
+            Language::En => "No accounts configured. Add one first with `qsw add`.",
+        }
+    }
+
+    /// 找不到健康且未超额账号的错误。
+    pub fn cli_err_no_healthy_account(self) -> &'static str {
+        match self {
+            Language::Zh => "未找到健康、未超额且有剩余积分的账号",
+            Language::En => "No healthy non-exceeded account with remaining credits found",
+        }
+    }
+
+    /// 在给定范围下找不到健康账号的错误。
+    pub fn cli_err_no_healthy_account_in_scope(self, scope: RegionScope) -> String {
+        let tag = scope.short_tag();
+        match self {
+            Language::Zh => format!("范围 [{tag}] 内未找到健康、未超额且有剩余积分的账号"),
+            Language::En => format!(
+                "No healthy non-exceeded account with remaining credits found in scope [{tag}]"
+            ),
+        }
+    }
+
+    /// 账号不存在错误。
+    pub fn cli_err_account_not_found(self, name: &str) -> String {
+        match self {
+            Language::Zh => format!("未找到账号 '{name}'"),
+            Language::En => format!("Account '{name}' not found"),
+        }
+    }
+
+    /// `qsw add` 联网校验失败的上下文提示。
+    pub fn cli_err_key_verification_failed(self) -> &'static str {
+        match self {
+            Language::Zh => "密钥校验失败（追加 --no-verify 可离线保存）",
+            Language::En => "Key verification failed (pass --no-verify to save offline anyway)",
+        }
+    }
+
+    /// `qsw clear` 清除指定范围 User 级令牌的提示。
+    pub fn cli_cleared_tokens(self, scope: RegionScope) -> String {
+        match (self, scope) {
+            (Language::Zh, RegionScope::All) => format!(
+                "已清除 User 级 {ENV_TOKEN_KEY} 与 {ENV_CN_TOKEN_KEY}（已回退到本地浏览器登录）。"
+            ),
+            (Language::Zh, RegionScope::Global) => format!(
+                "已清除 User 级 {ENV_TOKEN_KEY}（国际版 CLI 已回退到本地浏览器登录）。"
+            ),
+            (Language::Zh, RegionScope::China) => format!(
+                "已清除 User 级 {ENV_CN_TOKEN_KEY}（国内版 CLI 已回退到本地浏览器登录）。"
+            ),
+            (Language::En, RegionScope::All) => format!(
+                "Cleared global User {ENV_TOKEN_KEY} & {ENV_CN_TOKEN_KEY} (reverted to local browser auth)."
+            ),
+            (Language::En, RegionScope::Global) => format!(
+                "Cleared global User {ENV_TOKEN_KEY} (reverted Global CLI to local browser auth)."
+            ),
+            (Language::En, RegionScope::China) => format!(
+                "Cleared global User {ENV_CN_TOKEN_KEY} (reverted CN CLI to local browser auth)."
+            ),
+        }
+    }
+
+    /// 当前 Shell 仍残留某区域进程级令牌的提示。
+    pub fn cli_shell_still_has_token(self, env_key: &str) -> String {
+        match self {
+            Language::Zh => format!(
+                "注意: 当前 Shell 仍设置了 {env_key}。请执行 `Remove-Item Env:{env_key}` 或打开新终端。"
+            ),
+            Language::En => format!(
+                "Note: current shell still has {env_key} set. Run `Remove-Item Env:{env_key}` or open a new shell."
+            ),
+        }
+    }
+
+    /// `qsw init --install` 仅支持 PowerShell 的错误。
+    pub fn cli_err_install_powershell_only(self, shell: &str) -> String {
+        match self {
+            Language::Zh => format!(
+                "`--install` 仅支持 PowerShell Profile；请执行 `qsw init {shell}` 并在对应 Shell 配置中 source 输出内容。"
+            ),
+            Language::En => format!(
+                "`--install` is only supported for PowerShell profiles; run `qsw init {shell}` and source the output in your shell rc."
+            ),
+        }
+    }
+
+    /// `qsw init --install` 写入成功的提示。
+    pub fn cli_init_installed(self, path: &str) -> String {
+        match self {
+            Language::Zh => format!("已将 qsw Shell 包装函数安装到: {path}"),
+            Language::En => format!("Installed qsw shell wrapper into: {path}"),
+        }
+    }
+
+    /// `qsw init --install` 重新加载 Profile 的提示。
+    pub fn cli_init_reload_hint(self) -> &'static str {
+        match self {
+            Language::Zh => "执行 `. $PROFILE` 或重启 PowerShell 即可生效。",
+            Language::En => "Reload your profile with `. $PROFILE` or restart PowerShell to activate.",
+        }
+    }
+
+    /// `qsw lang` 成功持久化默认语言的提示。
+    pub fn cli_lang_saved(self) -> &'static str {
+        match self {
+            Language::Zh => "已将默认界面语言切换为：中文 (zh)",
+            Language::En => "Default UI language set to: English (en)",
+        }
+    }
+
+    /// `qsw lang` 查询当前默认语言的提示。
+    pub fn cli_lang_current(self) -> &'static str {
+        match self {
+            Language::Zh => "当前默认界面语言：中文 (zh)。可通过 `qsw lang en` 切换为英文。",
+            Language::En => {
+                "Current default UI language: English (en). Run `qsw lang zh` to switch to Chinese."
+            }
+        }
+    }
+
+    /// `qsw update` 开始检查更新的提示。
+    pub fn cli_update_checking(self, current: &str, target: Option<&str>) -> String {
+        match (self, target) {
+            (Language::Zh, None) => {
+                format!("正在从 GitHub Releases 检查更新（当前版本 v{current}）...")
+            }
+            (Language::En, None) => {
+                format!("Checking GitHub Releases for updates (current v{current})...")
+            }
+            (Language::Zh, Some(v)) => {
+                format!("正在查询指定版本 {v}（当前版本 v{current}）...")
+            }
+            (Language::En, Some(v)) => format!("Looking up release {v} (current v{current})..."),
+        }
+    }
+
+    /// `qsw update` 版本信息三行摘要。
+    pub fn cli_update_summary(
+        self,
+        current: &str,
+        tag: &str,
+        published: &str,
+        html_url: &str,
+    ) -> String {
+        match self {
+            Language::Zh => format!(
+                "当前版本 : v{current}\n目标版本 : {tag}{published}\n发布页面 : {html_url}"
+            ),
+            Language::En => format!(
+                "Current  : v{current}\nTarget   : {tag}{published}\nRelease  : {html_url}"
+            ),
+        }
+    }
+
+    /// `qsw update` 当前已是最新版本的提示。
+    pub fn cli_update_already_latest(self) -> &'static str {
+        match self {
+            Language::Zh => "当前已是最新版本（如需强制重装可追加 `--force`）。",
+            Language::En => "Already up to date (pass `--force` to reinstall).",
+        }
+    }
+
+    /// `qsw update` 当前已处于指定目标版本的提示。
+    pub fn cli_update_already_target(self, tag: &str) -> String {
+        match self {
+            Language::Zh => {
+                format!("当前已处于目标版本 {tag}（如需强制重装可追加 `--force`）。")
+            }
+            Language::En => {
+                format!("Already running target version {tag} (pass `--force` to reinstall).")
+            }
+        }
+    }
+
+    /// `qsw update --check` 发现新版本时的安装提示。
+    pub fn cli_update_available_hint(self, tag: &str) -> String {
+        match self {
+            Language::Zh => format!("提示: 发现新版本 {tag}，执行 `qsw update` 即可在线更新。"),
+            Language::En => {
+                format!("Update {tag} is available. Run `qsw update` to install.")
+            }
+        }
+    }
+
+    /// `qsw update --check --version` 指定版本时的安装提示。
+    pub fn cli_update_install_version_hint(self, version: &str) -> String {
+        match self {
+            Language::Zh => format!("提示: 执行 `qsw update --version {version}` 即可下载并安装。"),
+            Language::En => {
+                format!("Run `qsw update --version {version}` to download and install.")
+            }
+        }
+    }
+
+    /// `qsw update` 在线更新成功提示。
+    pub fn cli_update_done(self, tag: &str, path: &str) -> String {
+        match self {
+            Language::Zh => format!("{} 已更新至 {tag} ({path})", "OK".green().bold()),
+            Language::En => format!("{} Updated to {tag} ({path})", "OK".green().bold()),
+        }
+    }
+
+    /// `qsw status` 单区域标题行。
+    pub fn cli_status_region_title(self, region: Region, env_key: &str) -> String {
+        match (self, region) {
+            (Language::Zh, Region::China) => format!("=== 国内版 China ({env_key}) ==="),
+            (Language::Zh, _) => format!("=== 国际版 Global ({env_key}) ==="),
+            (Language::En, Region::China) => format!("=== China (CN) ({env_key}) ==="),
+            (Language::En, _) => format!("=== Global ({env_key}) ==="),
+        }
+    }
+
+    /// `qsw status` 单区域完整文本块。
+    #[allow(clippy::too_many_arguments)]
+    pub fn cli_status_region_block(
+        self,
+        region: Region,
+        env_key: &str,
+        effective_source: &str,
+        process_desc: &str,
+        user_desc: &str,
+        synced: bool,
+        cli_bin: &str,
+        cli_status: Option<&std::result::Result<serde_json::Value, String>>,
+    ) -> String {
+        let title = self.cli_status_region_title(region, env_key);
+        let mut out = String::new();
+        match self {
+            Language::Zh => {
+                out.push_str(&title);
+                out.push('\n');
+                out.push_str(&format!("  当前生效认证源 : {effective_source}\n"));
+                out.push_str(&format!("  进程级 PAT     : {process_desc}\n"));
+                out.push_str(&format!("  User 级 PAT    : {user_desc}\n"));
+                out.push_str(if synced {
+                    "  同步状态       : 已同步\n"
+                } else {
+                    "  同步状态       : 未同步（请重启终端或执行 `qsw init powershell --install`）\n"
+                });
+                if let Some(res) = cli_status {
+                    match res {
+                        Ok(val) => out.push_str(&format!(
+                            "  {cli_bin} 状态 : {}\n",
+                            serde_json::to_string_pretty(val)
+                                .unwrap_or_else(|_| "<unserializable>".to_string())
+                        )),
+                        Err(e) => out.push_str(&format!("  {cli_bin} 状态 : 失败 ({e})\n")),
+                    }
+                }
+            }
+            Language::En => {
+                out.push_str(&title);
+                out.push('\n');
+                out.push_str(&format!("  Effective Auth Source : {effective_source}\n"));
+                out.push_str(&format!("  Process Env Token     : {process_desc}\n"));
+                out.push_str(&format!("  User Persistent Token : {user_desc}\n"));
+                out.push_str(if synced {
+                    "  Sync Status           : Synced\n"
+                } else {
+                    "  Sync Status           : OUT OF SYNC (new terminal or `qsw init` needed)\n"
+                });
+                if let Some(res) = cli_status {
+                    match res {
+                        Ok(val) => out.push_str(&format!(
+                            "  {cli_bin} status      : {}\n",
+                            serde_json::to_string_pretty(val)
+                                .unwrap_or_else(|_| "<unserializable>".to_string())
+                        )),
+                        Err(e) => out.push_str(&format!("  {cli_bin} status      : ERROR ({e})\n")),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `qsw status` 单区域令牌描述（已知账号 / 外部密钥 / 未设置）。
+    pub fn cli_status_token_desc(
+        self,
+        token: Option<&str>,
+        account: Option<&str>,
+        masked: &str,
+    ) -> String {
+        match (self, token.is_some(), account) {
+            (Language::Zh, true, Some(n)) => format!("{n} ({masked})"),
+            (Language::Zh, true, None) => format!("外部密钥 ({masked})"),
+            (Language::Zh, false, _) => "<未设置>".to_string(),
+            (Language::En, true, Some(n)) => format!("{n} ({masked})"),
+            (Language::En, true, None) => format!("external ({masked})"),
+            (Language::En, false, _) => "<not set>".to_string(),
+        }
+    }
+
+    /// `qsw doctor` 配置文件路径检查行。
+    pub fn cli_doctor_config_line(self, path: &str, exists: bool) -> String {
+        match self {
+            Language::Zh => format!("配置文件路径   : {path}（存在: {exists}）"),
+            Language::En => format!("Config Path   : {path} (exists: {exists})"),
+        }
+    }
+
+    /// `qsw doctor` 已保存账号数检查行。
+    pub fn cli_doctor_accounts_line(self, count: usize) -> String {
+        match self {
+            Language::Zh => format!("已保存账号数  : {count}"),
+            Language::En => format!("Saved Accounts: {count}"),
+        }
+    }
+
+    /// `qsw doctor` CLI 二进制定位行。
+    pub fn cli_doctor_bin_line(self, label: &str, cli_bin: &str, located: &str) -> String {
+        match self {
+            Language::Zh => format!("{label} 可执行文件 : {cli_bin} -> {located}"),
+            Language::En => format!("{label} Bin  : {cli_bin} -> {located}"),
+        }
+    }
+
+    /// `qsw doctor` CLI 状态探针行。
+    pub fn cli_doctor_probe_line(
+        self,
+        label: &str,
+        version: &str,
+        auth_source: &str,
+        user: &str,
+    ) -> String {
+        match self {
+            Language::Zh => format!(
+                "{label} 状态探针 : 正常 (version={version}, auth_source={auth_source}, user={user})"
+            ),
+            Language::En => format!(
+                "{label} Probe: OK (version={version}, auth_source={auth_source}, user={user})"
+            ),
+        }
+    }
+
+    /// `qsw doctor` CLI 状态探针失败行。
+    pub fn cli_doctor_probe_failed(self, label: &str, err: &str) -> String {
+        match self {
+            Language::Zh => format!("{label} 状态探针 : 失败 ({err})"),
+            Language::En => format!("{label} Probe: FAILED ({err})"),
+        }
+    }
+
+    /// `qsw doctor` CLI 状态探针明确返回未登录（`logged_in: false`）时的提示行。
+    ///
+    /// 必须与「正常」区分开：CLI 在未登录时仍会以退出码 0 返回 `status -o json`，
+    /// 若只检查退出码与 JSON 可解析性，就会把未登录误报为「正常」。
+    pub fn cli_doctor_probe_not_logged_in(self, label: &str, version: &str) -> String {
+        match self {
+            Language::Zh => format!("{label} 状态探针 : 未登录 (version={version})"),
+            Language::En => format!("{label} Probe: NOT LOGGED IN (version={version})"),
+        }
+    }
+
+    /// `qsw doctor` 端点连通性行。
+    pub fn cli_doctor_endpoint_line(
+        self,
+        label: &str,
+        base_url: &str,
+        result: std::result::Result<u16, String>,
+    ) -> String {
+        let detail = match result {
+            Ok(code) => match self {
+                Language::Zh => format!("可达（探针 HTTP {code}）"),
+                Language::En => format!("reachable (probe HTTP {code})"),
+            },
+            Err(e) => match self {
+                Language::Zh => format!("不可达（{e}）"),
+                Language::En => format!("unreachable ({e})"),
+            },
+        };
+        match self {
+            Language::Zh => format!("{label} : {base_url} -> {detail}"),
+            Language::En => format!("{label} : {base_url} -> {detail}"),
+        }
+    }
+
+    /// `qsw doctor` 账号诊断标题行。
+    pub fn cli_doctor_account_title(self, name: &str, masked_key: &str) -> String {
+        match self {
+            Language::Zh => format!("\n账号诊断: '{name}' ({masked_key})"),
+            Language::En => format!("\nAccount Diagnostics: '{name}' ({masked_key})"),
+        }
+    }
+
+    /// `qsw doctor` 单个接口的诊断行。
+    pub fn cli_doctor_api_line(
+        self,
+        method_path: &str,
+        status: Option<u16>,
+        err: Option<&str>,
+    ) -> String {
+        match self {
+            Language::Zh => {
+                format!("    {method_path} -> 状态={status:?} 错误={err:?}")
+            }
+            Language::En => {
+                format!("    {method_path} -> status={status:?} err={err:?}")
+            }
+        }
+    }
+
+    /// `qsw doctor` 原始响应体行。
+    pub fn cli_doctor_body_line(self, body: &str) -> String {
+        match self {
+            Language::Zh => format!("      响应体: {body}"),
+            Language::En => format!("      body: {body}"),
+        }
+    }
+
+    /// 读取 PAT 密钥时的遮罩输入提示。
+    pub fn cli_prompt_enter_key(self) -> &'static str {
+        match self {
+            Language::Zh => "请输入 Qoder PAT 密钥: ",
+            Language::En => "Enter Qoder PAT key: ",
+        }
+    }
+
+    /// `qsw edit --key` 读取新密钥时的遮罩输入提示。
+    pub fn cli_prompt_enter_new_key(self) -> &'static str {
+        match self {
+            Language::Zh => "请输入新的 Qoder PAT 密钥: ",
+            Language::En => "Enter new Qoder PAT key: ",
+        }
+    }
+
+    /// 密钥为空错误。
+    pub fn cli_err_key_empty(self) -> &'static str {
+        match self {
+            Language::Zh => "密钥不能为空",
+            Language::En => "Key cannot be empty",
+        }
+    }
+
+    /// 从 stdin 读取密钥失败的上下文。
+    pub fn cli_err_read_key_stdin(self) -> &'static str {
+        match self {
+            Language::Zh => "从标准输入读取密钥失败",
+            Language::En => "Failed reading key from stdin",
+        }
+    }
+
+    /// 从终端读取密钥失败的上下文。
+    pub fn cli_err_read_key_terminal(self) -> &'static str {
+        match self {
+            Language::Zh => "从终端读取密钥失败",
+            Language::En => "Failed reading key from terminal",
+        }
+    }
+
+    /// 读取导入文件失败的上下文。
+    pub fn cli_err_read_import_file(self, file: &str) -> String {
+        match self {
+            Language::Zh => format!("读取导入文件 {file} 失败"),
+            Language::En => format!("Failed reading import file {file}"),
+        }
+    }
+
+    /// 序列化配置失败的上下文。
+    pub fn cli_err_serialize_config(self) -> &'static str {
+        match self {
+            Language::Zh => "序列化配置失败",
+            Language::En => "Failed to serialize config",
+        }
+    }
+
+    /// 读取配置文件失败的上下文。
+    pub fn cli_err_read_config(self, path: &str) -> String {
+        match self {
+            Language::Zh => format!("读取配置文件 {path} 失败"),
+            Language::En => format!("Failed to read config file {path}"),
+        }
+    }
+
+    /// 配置文件 JSON 非法时的上下文。
+    pub fn cli_err_invalid_config_json(self, path: &str) -> String {
+        match self {
+            Language::Zh => format!("配置文件 {path} 中的 JSON 非法"),
+            Language::En => format!("Invalid JSON in config file {path}"),
+        }
+    }
+
+    /// 配置文件路径本身是目录、或其父路径不是目录时的错误。
+    pub fn cli_err_config_path_not_directory(self, path: &str) -> String {
+        match self {
+            Language::Zh => format!("配置路径 {path} 不可用：目标本身是目录，或其上级路径不是目录"),
+            Language::En => format!(
+                "Config path {path} is unusable: the target itself is a directory, or a parent path is not a directory"
+            ),
+        }
+    }
+
+    /// 单个账号密钥解密失败时的定位上下文（含配置文件路径与账号名/下标）。
+    pub fn cli_err_decrypt_account_key(self, path: &str, account: &str, detail: &str) -> String {
+        match self {
+            Language::Zh => {
+                format!("解密配置文件 {path} 中账号 {account} 的密钥失败：{detail}")
+            }
+            Language::En => format!(
+                "Failed to decrypt the key of account {account} in config file {path}: {detail}"
+            ),
+        }
+    }
+
+    /// 导入内容既不是 JSON 数组也不是合法单对象时的错误。
+    pub fn cli_err_import_unsupported_json(self, detail: &str) -> String {
+        match self {
+            Language::Zh => format!(
+                "导入内容不是合法的 JSON 数组或规范对象格式（{detail}）；仅支持 JSON 数组或规范对象格式"
+            ),
+            Language::En => format!(
+                "Import content is not a valid JSON array or well-formed object ({detail}); only a JSON array or a well-formed object is supported"
+            ),
+        }
+    }
+
+    /// 账号名不能为空。
+    pub fn cli_err_account_name_empty(self) -> String {
+        match self {
+            Language::Zh => "账号名称不能为空".to_string(),
+            Language::En => "Account name cannot be empty".to_string(),
+        }
+    }
+
+    /// 账号密钥不能为空。
+    pub fn cli_err_account_key_empty(self) -> String {
+        match self {
+            Language::Zh => "账号密钥不能为空".to_string(),
+            Language::En => "Account key cannot be empty".to_string(),
+        }
+    }
+
+    /// 同名账号已存在（需 `--force` 覆盖）。
+    pub fn cli_err_account_already_exists(self, name: &str) -> String {
+        match self {
+            Language::Zh => format!("账号 '{name}' 已存在（使用 --force 覆盖）"),
+            Language::En => format!("Account '{name}' already exists (use --force to overwrite)"),
+        }
+    }
+
+    /// 密钥已被其他账号占用（需 `--force` 允许重复）。
+    pub fn cli_err_key_already_saved(self, name: &str) -> String {
+        match self {
+            Language::Zh => format!("该密钥已保存在账号 '{name}' 下（使用 --force 允许重复）"),
+            Language::En => format!(
+                "This key is already saved under account '{name}' (use --force to allow duplicate)"
+            ),
+        }
+    }
+
+    /// 重命名时新名称为空。
+    pub fn cli_err_new_account_name_empty(self) -> String {
+        match self {
+            Language::Zh => "新的账号名称不能为空".to_string(),
+            Language::En => "New account name cannot be empty".to_string(),
+        }
+    }
+
+    /// 重命名时新名称与其他账号冲突。
+    pub fn cli_err_rename_conflict(self, name: &str) -> String {
+        match self {
+            Language::Zh => format!("账号 '{name}' 已存在"),
+            Language::En => format!("Account '{name}' already exists"),
+        }
+    }
+
+    /// 导入条目缺少密钥。
+    pub fn cli_err_import_entry_empty_key(self, idx: usize) -> String {
+        match self {
+            Language::Zh => format!("JSON 条目 #{idx} 的密钥为空"),
+            Language::En => format!("JSON entry #{idx} has an empty key"),
+        }
+    }
+
+    /// 导入条目缺少非空 key 字段。
+    pub fn cli_err_import_entry_missing_key(self, idx: usize) -> String {
+        match self {
+            Language::Zh => format!("JSON 条目 #{idx} 缺少非空的 'key'"),
+            Language::En => format!("JSON entry #{idx} is missing a non-empty 'key'"),
+        }
+    }
+
+    /// 文本行缺少逗号后的密钥。
+    pub fn cli_err_import_line_missing_key(self, line: usize) -> String {
+        match self {
+            Language::Zh => format!("第 {line} 行在 ',' 之后缺少密钥"),
+            Language::En => format!("Line {line} is missing a key after ','"),
+        }
+    }
+
+    /// 文本行在 `=` 之后密钥为空。
+    pub fn cli_err_import_line_empty_key(self, line: usize) -> String {
+        match self {
+            Language::Zh => format!("第 {line} 行在 '=' 之后的密钥为空"),
+            Language::En => format!("Line {line} has an empty key after '='"),
+        }
+    }
+
+    /// 文本行区域取值非法。
+    pub fn cli_err_import_line_invalid_region(self, line: usize, detail: &str) -> String {
+        match self {
+            Language::Zh => format!("第 {line} 行的区域取值非法：{detail}"),
+            Language::En => format!("Invalid region on line {line}: {detail}"),
+        }
+    }
+
+    /// 区域别名无法识别。
+    pub fn cli_err_unsupported_region(self, other: &str) -> String {
+        match self {
+            Language::Zh => format!("不支持的区域 '{other}'（可选 auto、global、cn）"),
+            Language::En => format!("Unsupported region '{other}' (expected auto, global, or cn)"),
+        }
+    }
+
+    /// 解析 JSON 导入数组失败。
+    pub fn cli_err_import_json_array_parse(self, detail: &str) -> String {
+        match self {
+            Language::Zh => format!("解析 JSON 导入数组失败：{detail}"),
+            Language::En => format!("Failed to parse JSON import array: {detail}"),
+        }
+    }
+
+    /// 传入 Windows `.cmd`/`.bat` 批处理脚本的参数含控制字符被安全拦截时的错误提示。
+    pub fn runner_err_invalid_batch_args(self, cli_bin: &str, err: &str) -> String {
+        match self {
+            Language::Zh => format!(
+                "启动 '{cli_bin}' 失败：参数包含换行等无法安全传递给 Windows 批处理脚本的控制字符（{err}）"
+            ),
+            Language::En => format!(
+                "Failed to launch '{cli_bin}': arguments contain characters (such as newlines) that cannot be safely passed to a Windows batch script ({err})"
+            ),
         }
     }
 }

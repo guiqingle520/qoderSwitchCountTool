@@ -48,6 +48,14 @@ impl Region {
         }
     }
 
+    /// 返回对应区域 Qoder CLI 读取的个人访问令牌环境变量名（国内版为 `QODERCN_PERSONAL_ACCESS_TOKEN`）。
+    pub fn env_token_key(&self) -> &'static str {
+        match self {
+            Region::China => "QODERCN_PERSONAL_ACCESS_TOKEN",
+            Region::Global | Region::Auto => "QODER_PERSONAL_ACCESS_TOKEN",
+        }
+    }
+
     /// 在交互式弹窗中按顺序循环切换服务区域。
     pub fn next(&self) -> Self {
         match self {
@@ -59,6 +67,87 @@ impl Region {
 }
 
 impl fmt::Display for Region {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.short_tag())
+    }
+}
+
+/// 命令行范围筛选语义：用于 `clear` / `env` / `ls` / `use` / `auto` 的区域过滤。
+///
+/// 与 [`Region`] 的区别：`Region` 描述「单个账号所属区域或自动探测」，
+/// 而 `RegionScope` 描述「一次操作覆盖哪些区域」。`All` 表示不限定区域（双区域一并处理），
+/// CLI 上同时接受 `auto` 作为 `all` 的向后兼容别名。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RegionScope {
+    /// No restriction: covers both Global and CN (`auto` is a backward-compatible alias).
+    #[default]
+    #[value(name = "all", alias = "auto")]
+    All,
+    /// Global edition only (`global` / `glb` / `com`).
+    #[value(name = "global", alias = "glb", alias = "com")]
+    Global,
+    /// China edition only (`cn` / `china`).
+    #[value(name = "cn", alias = "china")]
+    China,
+}
+
+impl RegionScope {
+    /// 返回该范围覆盖的具体区域列表（`All` 同时包含国际版与国内版）。
+    pub fn regions(self) -> &'static [Region] {
+        match self {
+            RegionScope::All => &[Region::Global, Region::China],
+            RegionScope::Global => &[Region::Global],
+            RegionScope::China => &[Region::China],
+        }
+    }
+
+    /// 判断给定区域是否落在该范围内（`Auto` 视为尚未归属，按未探测处理并仅在 `All` 下命中）。
+    pub fn includes(self, region: Region) -> bool {
+        match self {
+            RegionScope::All => true,
+            RegionScope::Global => matches!(region, Region::Global),
+            RegionScope::China => matches!(region, Region::China),
+        }
+    }
+
+    /// 判断账号的生效区域是否落在该范围内。
+    pub fn matches_account(self, account: &AccountRecord) -> bool {
+        match self {
+            RegionScope::All => true,
+            _ => self.includes(account.effective_region()),
+        }
+    }
+
+    /// 返回用于表格与状态徽章展示的简短大写范围标签。
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            RegionScope::All => "ALL",
+            RegionScope::Global => "GLB",
+            RegionScope::China => "CN",
+        }
+    }
+
+    /// 由单个具体区域反推等价的范围（`Auto` 归入 `All`）。
+    pub fn from_region(region: Region) -> Self {
+        match region {
+            Region::China => RegionScope::China,
+            Region::Global => RegionScope::Global,
+            Region::Auto => RegionScope::All,
+        }
+    }
+
+    /// 将范围收敛为单个具体区域（`All` 回退为 `Auto`，交由自动探测决定）。
+    pub fn to_region(self) -> Region {
+        match self {
+            RegionScope::All => Region::Auto,
+            RegionScope::Global => Region::Global,
+            RegionScope::China => Region::China,
+        }
+    }
+}
+
+impl fmt::Display for RegionScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.short_tag())
     }
@@ -341,6 +430,52 @@ pub enum FetchState {
     Err(String),
 }
 
+/// 同时持有国际版（`QODER_PERSONAL_ACCESS_TOKEN`）与国内版（`QODERCN_PERSONAL_ACCESS_TOKEN`）的当前令牌值。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvTokenSet {
+    pub global: Option<String>,
+    pub china: Option<String>,
+}
+
+impl EnvTokenSet {
+    /// 获取指定区域当前配置的令牌（`Auto` 时优先返回国际版再回退国内版）。
+    pub fn for_region(&self, region: Region) -> Option<&str> {
+        match region {
+            Region::China => self.china.as_deref(),
+            Region::Global => self.global.as_deref(),
+            Region::Auto => self.global.as_deref().or(self.china.as_deref()),
+        }
+    }
+
+    /// 判断指定区域是否存在非空令牌设置。
+    pub fn has_override_for(&self, region: Region) -> bool {
+        match region {
+            Region::China => self.china.is_some(),
+            Region::Global => self.global.is_some(),
+            Region::Auto => self.global.is_some() || self.china.is_some(),
+        }
+    }
+
+    /// 更新指定区域的令牌值（`Auto` 归入国际版默认变量）。
+    pub fn set_for_region(&mut self, region: Region, token: Option<String>) {
+        match region {
+            Region::China => self.china = token,
+            Region::Global | Region::Auto => self.global = token,
+        }
+    }
+
+    /// 判断给定账号的密钥是否与对应区域的当前生效令牌一致。
+    pub fn matches_region_key(&self, region: Region, key: &str) -> bool {
+        match region {
+            Region::China => self.china.as_deref() == Some(key),
+            Region::Global => self.global.as_deref() == Some(key),
+            Region::Auto => {
+                self.global.as_deref() == Some(key) || self.china.as_deref() == Some(key)
+            }
+        }
+    }
+}
+
 /// 运行时账号快照，组合本地记录、实时请求状态以及进程/User 级环境变量激活标记。
 #[derive(Debug, Clone)]
 pub struct AccountSnapshot {
@@ -351,14 +486,15 @@ pub struct AccountSnapshot {
 }
 
 impl AccountSnapshot {
-    /// 根据账号记录与当前进程级、User 级环境变量令牌构造运行时快照。
+    /// 根据账号记录与双区域进程级、User 级环境变量令牌集合构造运行时快照。
     pub fn from_record(
         account: AccountRecord,
-        process_token: Option<&str>,
-        user_token: Option<&str>,
+        process_tokens: &EnvTokenSet,
+        user_tokens: &EnvTokenSet,
     ) -> Self {
-        let is_active_process = process_token.is_some_and(|t| t == account.key);
-        let is_active_user = user_token.is_some_and(|t| t == account.key);
+        let eff = account.effective_region();
+        let is_active_process = process_tokens.matches_region_key(eff, &account.key);
+        let is_active_user = user_tokens.matches_region_key(eff, &account.key);
         Self {
             account,
             state: FetchState::Idle,
@@ -367,9 +503,9 @@ impl AccountSnapshot {
         }
     }
 
-    /// 判断账号当前是否实际生效：若当前终端存在进程级环境变量覆盖则以进程级为准，否则以 User 级为准。
-    pub fn is_active_effective(&self, has_process_override: bool) -> bool {
-        if has_process_override {
+    /// 判断账号当前是否实际生效：同区域存在进程级覆盖时以进程级为准，否则以 User 级为准。
+    pub fn is_active_effective(&self, process_tokens: &EnvTokenSet) -> bool {
+        if process_tokens.has_override_for(self.account.effective_region()) {
             self.is_active_process
         } else {
             self.is_active_user
@@ -620,5 +756,119 @@ mod tests {
         let legacy = r#"{"cli_bin":"qodercli","timeout_secs":15}"#;
         let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
         assert!(parsed.recent_dirs.is_empty());
+    }
+
+    #[test]
+    fn env_token_set_isolates_global_and_china_regions() {        assert_eq!(Region::Global.env_token_key(), "QODER_PERSONAL_ACCESS_TOKEN");
+        assert_eq!(Region::China.env_token_key(), "QODERCN_PERSONAL_ACCESS_TOKEN");
+
+        let proc_tokens = EnvTokenSet {
+            global: None,
+            china: Some("pt-cn-active".to_string()),
+        };
+        let user_tokens = EnvTokenSet {
+            global: Some("pt-glb-active".to_string()),
+            china: Some("pt-cn-old".to_string()),
+        };
+
+        let mut glb_snap = make_snap("glb", 100.0, 0.0, false, false);
+        glb_snap.account.region = Region::Global;
+        glb_snap.account.key = "pt-glb-active".to_string();
+        let glb_built = AccountSnapshot::from_record(glb_snap.account, &proc_tokens, &user_tokens);
+        assert!(!glb_built.is_active_process);
+        assert!(glb_built.is_active_user);
+        // 中国区存在进程覆盖不应遮盖国际区 User 级激活状态
+        assert!(glb_built.is_active_effective(&proc_tokens));
+
+        let mut cn_old = make_snap("cn-old", 100.0, 0.0, false, false);
+        cn_old.account.region = Region::China;
+        cn_old.account.key = "pt-cn-old".to_string();
+        let cn_old_built = AccountSnapshot::from_record(cn_old.account, &proc_tokens, &user_tokens);
+        assert!(!cn_old_built.is_active_process);
+        assert!(cn_old_built.is_active_user);
+        assert!(!cn_old_built.is_active_effective(&proc_tokens));
+
+        let mut cn_new = make_snap("cn-new", 100.0, 0.0, false, false);
+        cn_new.account.region = Region::China;
+        cn_new.account.key = "pt-cn-active".to_string();
+        let cn_new_built = AccountSnapshot::from_record(cn_new.account, &proc_tokens, &user_tokens);
+        assert!(cn_new_built.is_active_process);
+        assert!(cn_new_built.is_active_effective(&proc_tokens));
+    }
+
+    #[test]
+    fn region_scope_parses_all_global_cn_and_auto_alias() {
+        // Clap 是 `--region` 的唯一解析入口：all / global / cn，
+        // 且 `auto` 保留为 `all` 的向后兼容别名
+        use clap::ValueEnum as _;
+        assert_eq!(RegionScope::from_str("all", false), Ok(RegionScope::All));
+        assert_eq!(RegionScope::from_str("auto", false), Ok(RegionScope::All));
+        assert_eq!(
+            RegionScope::from_str("global", false),
+            Ok(RegionScope::Global)
+        );
+        assert_eq!(RegionScope::from_str("glb", false), Ok(RegionScope::Global));
+        assert_eq!(RegionScope::from_str("com", false), Ok(RegionScope::Global));
+        assert_eq!(RegionScope::from_str("cn", false), Ok(RegionScope::China));
+        assert_eq!(RegionScope::from_str("china", false), Ok(RegionScope::China));
+        assert!(RegionScope::from_str("eu", false).is_err());
+
+        // 默认值与展示标签
+        assert_eq!(RegionScope::default(), RegionScope::All);
+        assert_eq!(RegionScope::All.short_tag(), "ALL");
+        assert_eq!(RegionScope::Global.short_tag(), "GLB");
+        assert_eq!(RegionScope::China.short_tag(), "CN");
+    }
+
+    #[test]
+    fn region_scope_covers_expected_regions_and_accounts() {
+        assert_eq!(RegionScope::All.regions(), &[Region::Global, Region::China]);
+        assert_eq!(RegionScope::Global.regions(), &[Region::Global]);
+        assert_eq!(RegionScope::China.regions(), &[Region::China]);
+
+        assert!(RegionScope::All.includes(Region::Global));
+        assert!(RegionScope::All.includes(Region::China));
+        assert!(RegionScope::All.includes(Region::Auto));
+        assert!(RegionScope::Global.includes(Region::Global));
+        assert!(!RegionScope::Global.includes(Region::China));
+        assert!(!RegionScope::Global.includes(Region::Auto));
+        assert!(RegionScope::China.includes(Region::China));
+        assert!(!RegionScope::China.includes(Region::Global));
+
+        let mut glb = make_snap("g", 1.0, 0.0, false, false).account;
+        glb.region = Region::Global;
+        let mut cn = make_snap("c", 1.0, 0.0, false, false).account;
+        cn.region = Region::China;
+        // 尚未探测完成的 Auto 账号只在 `All` 范围内命中
+        let mut auto = make_snap("a", 1.0, 0.0, false, false).account;
+        auto.region = Region::Auto;
+        auto.detected_region = None;
+        let mut auto_cn = make_snap("ac", 1.0, 0.0, false, false).account;
+        auto_cn.region = Region::Auto;
+        auto_cn.detected_region = Some(Region::China);
+
+        assert!(RegionScope::All.matches_account(&glb));
+        assert!(RegionScope::All.matches_account(&cn));
+        assert!(RegionScope::All.matches_account(&auto));
+        assert!(RegionScope::Global.matches_account(&glb));
+        assert!(!RegionScope::Global.matches_account(&cn));
+        assert!(!RegionScope::Global.matches_account(&auto));
+        assert!(RegionScope::China.matches_account(&cn));
+        assert!(RegionScope::China.matches_account(&auto_cn));
+        assert!(!RegionScope::China.matches_account(&auto));
+    }
+
+    #[test]
+    fn region_scope_round_trips_with_region() {
+        assert_eq!(RegionScope::from_region(Region::China), RegionScope::China);
+        assert_eq!(RegionScope::from_region(Region::Global), RegionScope::Global);
+        assert_eq!(RegionScope::from_region(Region::Auto), RegionScope::All);
+
+        assert_eq!(RegionScope::China.to_region(), Region::China);
+        assert_eq!(RegionScope::Global.to_region(), Region::Global);
+        assert_eq!(RegionScope::All.to_region(), Region::Auto);
+
+        assert_eq!(RegionScope::default(), RegionScope::All);
+        assert_eq!(RegionScope::All.short_tag(), "ALL");
     }
 }

@@ -3,18 +3,26 @@
 //! 负责 PAT 换取短时 Job Token、并发查询额度与用户信息、`Auto` 区域自动探测、
 //! 兼容多版本服务端载荷的容错解析，以及 `qsw doctor --raw` 诊断输出脱敏。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
 use futures::future::join_all;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::models::{AccountProfile, AccountRecord, QuotaBucket, QuotaUsage, Region};
 use crate::store::mask_key;
 
 // 与官方 Qoder CLI 对齐的客户端 User-Agent
 const USER_AGENT: &str = "qodercli/1.1.106";
+
+/// 批量刷新账号时允许的最大并发请求数。
+///
+/// 每个账号的 `Auto` 探测可能同时向国际版与国内版两个端点发请求，
+/// 因此这里取 6~8 的保守上限，避免一次性打开过多连接触发服务端限流。
+pub const MAX_CONCURRENT_ACCOUNT_FETCHES: usize = 6;
 
 /// 单个账号向 Qoder OpenAPI 刷新的执行结果（含识别出的服务区域）。
 #[derive(Debug, Clone)]
@@ -183,8 +191,22 @@ impl QoderClient {
     }
 
     /// 并发拉取切片内所有账号的状态，并保持返回顺序与输入切片一一对应。
+    ///
+    /// 使用 [`Semaphore`] 将同时在途的账号请求数限制在 [`MAX_CONCURRENT_ACCOUNT_FETCHES`]，
+    /// 避免账号较多时一次性打满连接导致服务端限流或本机端口耗尽。
     pub async fn fetch_all_accounts(&self, accounts: &[AccountRecord]) -> Vec<AccountFetchResult> {
-        let futs = accounts.iter().map(|acc| self.fetch_account(acc));
+        let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_ACCOUNT_FETCHES));
+        let futs = accounts.iter().map(|acc| {
+            let limiter = Arc::clone(&limiter);
+            async move {
+                // 信号量仅在请求生命周期内持有，任务结束即归还配额
+                let _permit = limiter
+                    .acquire_owned()
+                    .await
+                    .expect("account fetch semaphore is never closed");
+                self.fetch_account(acc).await
+            }
+        });
         join_all(futs).await
     }
 
@@ -750,6 +772,52 @@ pub fn redact_value(val: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn concurrency_limit_is_within_expected_bounds() {
+        assert!(
+            (6..=8).contains(&MAX_CONCURRENT_ACCOUNT_FETCHES),
+            "limit must stay in the 6..=8 range, got {MAX_CONCURRENT_ACCOUNT_FETCHES}"
+        );
+    }
+
+    /// 复刻 `fetch_all_accounts` 的信号量门控逻辑，验证在途任务数从不超过上限且返回顺序保持不变。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn semaphore_gates_in_flight_tasks_and_preserves_order() {
+        use futures::future::join_all;
+
+        let total = 24usize;
+        let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_ACCOUNT_FETCHES));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let futs = (0..total).map(|idx| {
+            let limiter = Arc::clone(&limiter);
+            let in_flight = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak);
+            async move {
+                let _permit = limiter.acquire_owned().await.unwrap();
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                // 让出调度，让更多任务有机会同时进入临界区
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                idx
+            }
+        });
+
+        let results = join_all(futs).await;
+        assert_eq!(results, (0..total).collect::<Vec<_>>());
+        assert!(
+            peak.load(Ordering::SeqCst) <= MAX_CONCURRENT_ACCOUNT_FETCHES,
+            "peak in-flight {} exceeded limit {MAX_CONCURRENT_ACCOUNT_FETCHES}",
+            peak.load(Ordering::SeqCst)
+        );
+        // 任务数远大于上限时确实发生了排队（峰值应大于 1）
+        assert!(peak.load(Ordering::SeqCst) > 1);
+    }
 
     #[test]
     fn parse_top_level_quota_usage_payload() {

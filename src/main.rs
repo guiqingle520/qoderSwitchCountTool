@@ -25,8 +25,9 @@ use serde_json::json;
 use crate::api::{AccountFetchResult, QoderClient};
 use crate::cli::{Cli, Commands};
 use crate::env_switch::{
-    clear_user_persistent_token, format_env_snippet, init_script, install_powershell_profile,
-    read_process_token, read_user_persistent_token, set_user_persistent_token, ShellKind,
+    clear_user_persistent_token_for, format_env_snippet_for, format_env_sync_snippets,
+    init_script, install_powershell_profile, read_process_tokens, read_user_persistent_tokens,
+    set_user_persistent_token_for, ShellKind, ENV_CN_TOKEN_KEY, ENV_TOKEN_KEY,
 };
 use crate::format::{
     format_credits, render_accounts_json, render_accounts_table,
@@ -34,7 +35,7 @@ use crate::format::{
 use crate::i18n::Language;
 use crate::models::{
     pick_best_account, sort_snapshots, AccountRecord, AccountSnapshot, AppConfig, FetchState,
-    Region, SortBy,
+    Region, RegionScope, SortBy,
 };
 use crate::runner::{
     default_launch_dir, locate_cli_binary, pick_directory_native, query_qodercli_status,
@@ -65,6 +66,9 @@ async fn run() -> Result<()> {
     cleanup_old_binary();
 
     let cli = Cli::parse();
+    // 把 `--lang` 显式选择注入全局覆盖，使 `store` 等无法从调用链拿到 `lang` 的底层模块
+    // 也能输出与用户选择一致语言的报错文案（必须在 `load_config` 之前完成）
+    Language::set_forced(cli.lang);
     let mut cfg = load_config()?;
     // 界面语言生效优先级：`--lang` 参数 > `QSW_LANG` 环境变量 > 配置文件持久化语言
     let lang = cli
@@ -76,7 +80,7 @@ async fn run() -> Result<()> {
     // 未指定子命令时默认启动交互式 TUI 面板
     match cli.command.unwrap_or(Commands::Tui) {
         Commands::Tui => {
-            let action = run_tui(cfg.clone(), client, lang).await?;
+            let action = run_tui(cfg.clone(), client.clone(), lang).await?;
             match action {
                 TuiExitAction::Quit => {}
                 // 若用户在 TUI 中按下 `x` 并确认启动目录，则在完全释放终端后于目标目录下启动对应账号的 qodercli
@@ -86,29 +90,34 @@ async fn run() -> Result<()> {
                 } => {
                     // 重新加载一次配置，确保感知到 TUI 运行期间修改的设置与最近目录历史
                     let mut latest_cfg = load_config().unwrap_or(cfg);
-                    latest_cfg.settings.record_recent_dir(&working_dir);
-                    let _ = save_config(&latest_cfg);
-                    let cli_bin =
-                        resolve_cli_bin(&latest_cfg.settings, account.effective_region());
-                    match lang {
-                        Language::Zh => println!(
-                            "正在目录 {} 中以账号 '{}' 启动 {}...",
-                            working_dir.display(),
-                            account.name,
-                            cli_bin
-                        ),
-                        Language::En => println!(
-                            "Launching {} with account '{}' in {}...",
-                            cli_bin,
-                            account.name,
-                            working_dir.display()
-                        ),
-                    }
+                    // TUI 可能在探测完成前就退出（例如用户立即按 `x`），此处兜底解析 `Auto` 区域，
+                    // 避免 CN 账号被误当作国际版而调用 `qodercli` 与 `QODER_PERSONAL_ACCESS_TOKEN`
+                    let resolved = match ensure_resolved_region(&mut latest_cfg, &client, &account.name)
+                        .await
+                    {
+                        Ok(acc) => acc,
+                        Err(_) => *account,
+                    };
+                    let eff_region = resolved.effective_region();
+                    let cli_bin = resolve_cli_bin(&latest_cfg.settings, eff_region);
+                    println!(
+                        "{}",
+                        lang.cli_launching_account(
+                            &cli_bin,
+                            &resolved.name,
+                            &working_dir.display().to_string()
+                        )
+                    );
                     let code = run_qodercli(
                         &cli_bin,
-                        Some(&account.key),
+                        eff_region,
+                        Some(&resolved.key),
                         Some(&working_dir),
                         &[],
+                        || {
+                            latest_cfg.settings.record_recent_dir(&working_dir);
+                            let _ = save_config(&latest_cfg);
+                        },
                     )?;
                     if code != 0 {
                         std::process::exit(code);
@@ -124,8 +133,9 @@ async fn run() -> Result<()> {
             json,
             no_refresh,
             sort,
+            region,
         } => {
-            handle_ls(&mut cfg, &client, json, no_refresh, sort, lang).await?;
+            handle_ls(&mut cfg, &client, json, no_refresh, sort, region, lang).await?;
         }
         Commands::Add {
             name,
@@ -137,7 +147,7 @@ async fn run() -> Result<()> {
             force,
         } => {
             handle_add(
-                &mut cfg, &client, name, key, region, base_url, note, no_verify, force,
+                &mut cfg, &client, name, key, region, base_url, note, no_verify, force, lang,
             )
             .await?;
         }
@@ -147,21 +157,20 @@ async fn run() -> Result<()> {
             no_verify,
             force,
         } => {
-            handle_import(&mut cfg, &client, &file, region, no_verify, force).await?;
+            handle_import(&mut cfg, &client, &file, region, no_verify, force, lang).await?;
         }
         Commands::Rm { name } => {
             let removed = remove_account(&mut cfg, &name)?;
             save_config(&cfg)?;
             println!(
-                "Removed account '{}' ({}).",
-                removed.name,
-                mask_key(&removed.key)
+                "{}",
+                lang.cli_removed_account(&removed.name, &mask_key(&removed.key))
             );
         }
         Commands::Rename { old, new } => {
             rename_account(&mut cfg, &old, &new)?;
             save_config(&cfg)?;
-            println!("Renamed account '{old}' -> '{new}'.");
+            println!("{}", lang.cli_renamed_account(&old, &new));
         }
         Commands::Edit {
             name,
@@ -171,48 +180,61 @@ async fn run() -> Result<()> {
             clear_base_url,
             note,
         } => {
-            handle_edit(&mut cfg, &name, key, region, base_url, clear_base_url, note)?;
+            handle_edit(
+                &mut cfg, &name, key, region, base_url, clear_base_url, note, lang,
+            )?;
         }
-        Commands::Use { name, best } => {
-            handle_use(&mut cfg, &client, name, best).await?;
+        Commands::Use { name, best, region } => {
+            handle_use(&mut cfg, &client, name, best, region, lang).await?;
         }
-        Commands::Auto => {
-            handle_use(&mut cfg, &client, None, true).await?;
+        Commands::Auto { region } => {
+            handle_use(&mut cfg, &client, None, true, region, lang).await?;
         }
-        Commands::Clear => {
-            clear_user_persistent_token()?;
-            println!("Cleared global User QODER_PERSONAL_ACCESS_TOKEN (reverted to local browser auth).");
-            if read_process_token().is_some() {
-                println!(
-                    "Note: current shell still has QODER_PERSONAL_ACCESS_TOKEN set. Run `Remove-Item Env:QODER_PERSONAL_ACCESS_TOKEN` or open a new shell."
-                );
+        Commands::Clear { region } => {
+            clear_user_persistent_token_for(region)?;
+            println!("{}", lang.cli_cleared_tokens(region));
+            let proc_tokens = read_process_tokens();
+            if region.includes(Region::Global) && proc_tokens.global.is_some() {
+                println!("{}", lang.cli_shell_still_has_token(ENV_TOKEN_KEY));
+            }
+            if region.includes(Region::China) && proc_tokens.china.is_some() {
+                println!("{}", lang.cli_shell_still_has_token(ENV_CN_TOKEN_KEY));
             }
         }
         Commands::Run {
             name,
             best,
             browser,
+            region,
             dir,
             pick,
             args,
         } => {
-            handle_run(&mut cfg, &client, name, best, browser, dir, pick, args, lang).await?;
+            handle_run(
+                &mut cfg, &client, name, best, browser, region, dir, pick, args, lang,
+            )
+            .await?;
         }
-        Commands::Env { name, clear, shell } => {
-            handle_env(&cfg, name, clear, shell)?;
+        Commands::Env {
+            name,
+            clear,
+            region,
+            shell,
+        } => {
+            handle_env(&mut cfg, &client, name, clear, region, shell).await?;
         }
         Commands::Init {
             shell,
             install,
             profile_path,
         } => {
-            handle_init(shell, install, profile_path)?;
+            handle_init(shell, install, profile_path, lang)?;
         }
         Commands::Status { verify_cli, json } => {
             handle_status(&cfg, verify_cli, json, lang)?;
         }
         Commands::Doctor { name, raw } => {
-            handle_doctor(&cfg, &client, name, raw).await?;
+            handle_doctor(&cfg, &client, name, raw, lang).await?;
         }
         Commands::Lang { language } => {
             handle_lang(&mut cfg, language)?;
@@ -235,8 +257,8 @@ async fn refresh_snapshots(
     client: &QoderClient,
     do_refresh: bool,
 ) -> Result<Vec<AccountSnapshot>> {
-    let process_token = read_process_token();
-    let user_token = read_user_persistent_token().ok().flatten();
+    let process_tokens = read_process_tokens();
+    let user_tokens = read_user_persistent_tokens().unwrap_or_default();
 
     // 开启 `--no-refresh` 或当前无账号时直接基于本地缓存构造快照
     if !do_refresh || cfg.accounts.is_empty() {
@@ -244,9 +266,7 @@ async fn refresh_snapshots(
             .accounts
             .iter()
             .cloned()
-            .map(|a| {
-                AccountSnapshot::from_record(a, process_token.as_deref(), user_token.as_deref())
-            })
+            .map(|a| AccountSnapshot::from_record(a, &process_tokens, &user_tokens))
             .collect());
     }
 
@@ -274,11 +294,7 @@ async fn refresh_snapshots(
             }
             Err(err) => FetchState::Err(err),
         };
-        let mut snap = AccountSnapshot::from_record(
-            acc.clone(),
-            process_token.as_deref(),
-            user_token.as_deref(),
-        );
+        let mut snap = AccountSnapshot::from_record(acc.clone(), &process_tokens, &user_tokens);
         snap.state = state;
         snapshots.push(snap);
     }
@@ -290,18 +306,19 @@ async fn refresh_snapshots(
     Ok(snapshots)
 }
 
-// 处理 `qsw ls`：刷新（可选）、排序并输出 JSON 或彩色表格
+// 处理 `qsw ls`：刷新（可选）、按范围过滤、排序并输出 JSON 或彩色表格
+#[allow(clippy::too_many_arguments)]
 async fn handle_ls(
     cfg: &mut AppConfig,
     client: &QoderClient,
     json: bool,
     no_refresh: bool,
     sort: SortBy,
+    region: RegionScope,
     lang: Language,
 ) -> Result<()> {
-    let process_token = read_process_token();
-    let user_token = read_user_persistent_token().ok().flatten();
-    let has_process_override = process_token.is_some();
+    let process_tokens = read_process_tokens();
+    let user_tokens = read_user_persistent_tokens().unwrap_or_default();
 
     let (mut snapshots, update_hint) = if json {
         (refresh_snapshots(cfg, client, !no_refresh).await?, None)
@@ -318,21 +335,22 @@ async fn handle_ls(
         );
         (snaps_res?, hint)
     };
+    // `--region` 为 `All` 时不过滤，否则仅保留生效区域落在范围内的账号
+    if region != RegionScope::All {
+        snapshots.retain(|s| region.matches_account(&s.account));
+    }
     sort_snapshots(&mut snapshots, sort);
 
     if json {
-        println!("{}", render_accounts_json(&snapshots, has_process_override)?);
+        println!("{}", render_accounts_json(&snapshots, &process_tokens)?);
         return Ok(());
     }
 
     if snapshots.is_empty() {
-        match lang {
-            Language::Zh => println!(
-                "暂未配置任何 Qoder 账号。\n添加账号: qsw add <别名> --key <PAT>\n批量导入: qsw import keys.txt"
-            ),
-            Language::En => println!(
-                "No Qoder accounts configured yet.\nAdd one with: qsw add <name> --key <PAT>\nOr import a file: qsw import keys.txt"
-            ),
+        if region == RegionScope::All {
+            println!("{}", lang.cli_ls_no_accounts());
+        } else {
+            println!("{}", lang.cli_ls_no_accounts_in_scope(region));
         }
         if let Some(upd) = update_hint {
             print!("{}", lang.ls_update_notice(&upd.latest_tag, CURRENT_VERSION));
@@ -345,9 +363,8 @@ async fn handle_ls(
         "{}",
         render_accounts_table(
             &snapshots,
-            has_process_override,
-            user_token.as_deref(),
-            process_token.as_deref(),
+            &process_tokens,
+            &user_tokens,
             &cfg_path_str,
             lang
         )
@@ -359,21 +376,23 @@ async fn handle_ls(
 }
 
 // 从 stdin（`--key -`）、命令行参数或无回显交互输入读取 PAT 密钥
-fn read_key_from_input(key_arg: Option<String>, prompt: &str) -> Result<String> {
+fn read_key_from_input(key_arg: Option<String>, prompt: &str, lang: Language) -> Result<String> {
     let raw = match key_arg.as_deref() {
         Some("-") => {
             let mut buf = String::new();
             io::stdin()
                 .read_to_string(&mut buf)
-                .context("Failed reading key from stdin")?;
+                .context(lang.cli_err_read_key_stdin())?;
             buf
         }
         Some(k) => k.to_string(),
-        None => rpassword::prompt_password(prompt).context("Failed reading key from terminal")?,
+        None => {
+            rpassword::prompt_password(prompt).context(lang.cli_err_read_key_terminal())?
+        }
     };
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
-        bail!("Key cannot be empty");
+        bail!(lang.cli_err_key_empty());
     }
     Ok(trimmed)
 }
@@ -390,8 +409,9 @@ async fn handle_add(
     note: Option<String>,
     no_verify: bool,
     force: bool,
+    lang: Language,
 ) -> Result<()> {
-    let resolved_key = read_key_from_input(key, "Enter Qoder PAT key: ")?;
+    let resolved_key = read_key_from_input(key, lang.cli_prompt_enter_key(), lang)?;
     let resolved_name = name
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -412,9 +432,8 @@ async fn handle_add(
 
     if !no_verify {
         let res = client.fetch_account(&record).await;
-        apply_fetch_to_record(&mut record, res).context(
-            "Key verification failed (pass --no-verify to save offline anyway)",
-        )?;
+        apply_fetch_to_record(&mut record, res)
+            .context(lang.cli_err_key_verification_failed())?;
     }
 
     add_account(cfg, record.clone(), force)?;
@@ -423,14 +442,16 @@ async fn handle_add(
     let rem_str = record
         .cached_quota
         .as_ref()
-        .map(|q| format!(" | Remaining: {} credits", format_credits(q.total_remaining())))
+        .map(|q| lang.cli_remaining_suffix(&format_credits(q.total_remaining())))
         .unwrap_or_default();
     println!(
-        "Saved account '{}' ({}) [{}]{}",
-        record.name,
-        mask_key(&record.key),
-        record.effective_region().short_tag(),
-        rem_str
+        "{}",
+        lang.cli_saved_account(
+            &record.name,
+            &mask_key(&record.key),
+            record.effective_region().short_tag(),
+            &rem_str
+        )
     );
     Ok(())
 }
@@ -454,6 +475,7 @@ fn apply_fetch_to_record(record: &mut AccountRecord, res: AccountFetchResult) ->
 }
 
 // 处理 `qsw import`：解析文件后先在临时配置中预校验去重，再按需并发验证导入
+#[allow(clippy::too_many_arguments)]
 async fn handle_import(
     cfg: &mut AppConfig,
     client: &QoderClient,
@@ -461,12 +483,13 @@ async fn handle_import(
     default_region: Region,
     no_verify: bool,
     force: bool,
+    lang: Language,
 ) -> Result<()> {
     let content = std::fs::read_to_string(file)
-        .with_context(|| format!("Failed reading import file {}", file.display()))?;
+        .with_context(|| lang.cli_err_read_import_file(&file.display().to_string()))?;
     let entries = parse_import_content(&content)?;
     if entries.is_empty() {
-        println!("No entries found in {}", file.display());
+        println!("{}", lang.cli_import_no_entries(&file.display().to_string()));
         return Ok(());
     }
 
@@ -491,14 +514,14 @@ async fn handle_import(
             last_checked_at: None,
         };
         if let Err(e) = add_account(&mut temp_cfg, rec.clone(), force) {
-            eprintln!("Skip '{}': {e}", rec.name);
+            eprintln!("{}", lang.cli_import_skip_entry(&rec.name, &e.to_string()));
             continue;
         }
         staged.push(rec);
     }
 
     if staged.is_empty() {
-        bail!("No new valid entries to import.");
+        bail!(lang.cli_import_nothing_valid());
     }
 
     let mut imported = 0usize;
@@ -520,17 +543,18 @@ async fn handle_import(
                         .map(|q| format_credits(q.total_remaining()))
                         .unwrap_or_else(|| "-".to_string());
                     println!(
-                        "  {} {} [{}] ({} credits remaining)",
-                        "OK".green().bold(),
-                        rec.name,
-                        rec.effective_region().short_tag(),
-                        rem
+                        "{}",
+                        lang.cli_import_ok_entry(
+                            &rec.name,
+                            rec.effective_region().short_tag(),
+                            &rem
+                        )
                     );
                     add_account(cfg, rec, force)?;
                     imported += 1;
                 }
                 Err(err) => {
-                    eprintln!("  {} {} ({err})", "FAIL".red().bold(), rec.name);
+                    eprintln!("{}", lang.cli_import_fail_entry(&rec.name, &err.to_string()));
                     failed += 1;
                 }
             }
@@ -538,11 +562,12 @@ async fn handle_import(
     }
 
     save_config(cfg)?;
-    println!("Imported {imported} account(s), failed/skipped {failed}.");
+    println!("{}", lang.cli_import_summary(imported, failed));
     Ok(())
 }
 
 // 处理 `qsw edit`：更新指定账号字段；若变更密钥/区域/自定义地址则清空旧缓存
+#[allow(clippy::too_many_arguments)]
 fn handle_edit(
     cfg: &mut AppConfig,
     name: &str,
@@ -551,14 +576,15 @@ fn handle_edit(
     base_url: Option<String>,
     clear_base_url: bool,
     note: Option<String>,
+    lang: Language,
 ) -> Result<()> {
     let resolved_key = match key {
-        Some(k) => Some(read_key_from_input(Some(k), "Enter new Qoder PAT key: ")?),
+        Some(k) => Some(read_key_from_input(Some(k), lang.cli_prompt_enter_new_key(), lang)?),
         None => None,
     };
 
     let acc = find_account_mut(cfg, name)
-        .with_context(|| format!("Account '{name}' not found"))?;
+        .with_context(|| lang.cli_err_account_not_found(name))?;
 
     // 仅修改备注时保留现有额度缓存；变更认证或端点相关字段时则失效旧缓存以免展示过期信息
     let mut clear_cache = false;
@@ -592,57 +618,114 @@ fn handle_edit(
 
     let display_name = acc.name.clone();
     save_config(cfg)?;
-    println!("Updated account '{display_name}'.");
+    println!("{}", lang.cli_updated_account(&display_name));
     Ok(())
 }
 
-// 处理 `qsw use` / `qsw auto`：将指定或积分最多的健康账号写入 User 级持久化环境变量
+// 若账号区域仍为 `Auto` 且未配置自定义地址，在切换或启动前实时探测所属区域（确保 CN 账号匹配 `qoderclicn` 与 `QODERCN_PERSONAL_ACCESS_TOKEN`）
+async fn ensure_resolved_region(
+    cfg: &mut AppConfig,
+    client: &QoderClient,
+    name: &str,
+) -> Result<AccountRecord> {
+    let mut acc = find_account(cfg, name)
+        .with_context(|| format!("Account '{name}' not found"))?
+        .clone();
+    if acc.effective_region() == Region::Auto && acc.base_url.is_none() {
+        let res = client.fetch_account(&acc).await;
+        if let Some(reg) = res.detected_region {
+            acc.detected_region = Some(reg);
+            if let Some(stored) = find_account_mut(cfg, name) {
+                stored.detected_region = Some(reg);
+                if let Ok((quota, profile)) = res.outcome {
+                    stored.cached_quota = Some(quota);
+                    if let Some(p) = profile {
+                        stored.cached_profile = Some(p);
+                    }
+                    stored.last_checked_at = Some(Utc::now());
+                }
+            }
+            let _ = save_config(cfg);
+        }
+    }
+
+    Ok(acc)
+}
+
+// 处理 `qsw use` / `qsw auto`：按账号区域将指定或积分最多的健康账号写入对应 User 级持久化环境变量
 async fn handle_use(
     cfg: &mut AppConfig,
     client: &QoderClient,
     name: Option<String>,
     best: bool,
+    region: RegionScope,
+    lang: Language,
 ) -> Result<()> {
-    let (target_name, target_key, extra_info) = if best {
+    let (target_name, target_key, target_region, extra_info) = if best {
         if cfg.accounts.is_empty() {
-            bail!("No accounts configured. Add one first with `qsw add`.");
+            bail!(lang.cli_err_no_accounts_configured());
         }
         let snapshots = refresh_snapshots(cfg, client, true).await?;
-        let winner = pick_best_account(&snapshots)
-            .context("No healthy non-exceeded account with remaining credits found")?;
+        // `--region` 为 `All` 时在全部账号中择优，否则仅在指定区域范围内择优
+        let filtered: Vec<AccountSnapshot> = if region == RegionScope::All {
+            snapshots
+        } else {
+            snapshots
+                .into_iter()
+                .filter(|s| region.matches_account(&s.account))
+                .collect()
+        };
+        let winner = pick_best_account(&filtered).with_context(|| {
+            if region == RegionScope::All {
+                lang.cli_err_no_healthy_account().to_string()
+            } else {
+                lang.cli_err_no_healthy_account_in_scope(region)
+            }
+        })?;
         (
             winner.account.name.clone(),
             winner.account.key.clone(),
-            format!(" ({} credits remaining)", format_credits(winner.remaining_credits())),
+            winner.account.effective_region(),
+            lang.cli_best_remaining_suffix(&format_credits(winner.remaining_credits())),
         )
     } else if let Some(n) = name {
-        let acc = find_account(cfg, &n)
-            .with_context(|| format!("Account '{n}' not found"))?;
-        (acc.name.clone(), acc.key.clone(), String::new())
+        let acc = ensure_resolved_region(cfg, client, &n).await?;
+        let reg = acc.effective_region();
+        (acc.name, acc.key, reg, String::new())
     } else {
-        bail!("Specify an account name or pass `--best` (or use `qsw auto`).");
+        bail!(lang.cli_err_use_needs_target());
     };
 
-    set_user_persistent_token(&target_key)?;
+    let env_key = target_region.env_token_key();
+    set_user_persistent_token_for(target_region, &target_key)?;
     println!(
-        "Switched global User QODER_PERSONAL_ACCESS_TOKEN -> '{}' ({}){}",
-        target_name,
-        mask_key(&target_key),
-        extra_info
+        "{}",
+        lang.cli_switched_token(
+            env_key,
+            target_region.short_tag(),
+            &target_name,
+            &mask_key(&target_key),
+            &extra_info
+        )
     );
 
-    if read_process_token().as_deref() != Some(target_key.as_str()) {
+    let proc_tokens = read_process_tokens();
+    if proc_tokens.for_region(target_region) != Some(target_key.as_str()) {
         println!(
-            "Tip: to apply in the current PowerShell session right now, run:\n  {}",
-            format_env_snippet(Some(&target_key), ShellKind::PowerShell)
+            "{}",
+            lang.cli_apply_in_current_shell(&format_env_snippet_for(
+                RegionScope::from_region(target_region),
+                Some(&target_key),
+                ShellKind::PowerShell
+            ))
         );
-        println!("Or install auto-sync once via: qsw init powershell --install");
+        println!("{}", lang.cli_install_autosync_hint());
     }
 
     Ok(())
 }
 
-// 处理 `qsw run`：不改动全局环境变量，按需选定账号或浏览器模式以及工作目录单次启动 `qodercli` 并透传退出码
+// 处理 `qsw run`：不改动全局环境变量，按区域自动匹配 `qodercli` / `qoderclicn` 与对应 PAT 变量单次启动
 #[allow(clippy::too_many_arguments)]
 async fn handle_run(
     cfg: &mut AppConfig,
@@ -650,6 +733,7 @@ async fn handle_run(
     name: Option<String>,
     best: bool,
     browser: bool,
+    region: Region,
     dir: Option<PathBuf>,
     pick: bool,
     args: Vec<String>,
@@ -658,10 +742,7 @@ async fn handle_run(
     let working_dir = if pick {
         let initial = default_launch_dir(&cfg.settings);
         let Some(picked) = pick_directory_native(Some(&initial), lang.picker_prompt())? else {
-            match lang {
-                Language::Zh => println!("已取消目录选择，未启动 qodercli。"),
-                Language::En => println!("Folder selection cancelled; qodercli not launched."),
-            }
+            println!("{}", lang.cli_picker_cancelled());
             return Ok(());
         };
         Some(validate_working_dir(&picked.to_string_lossy())?)
@@ -671,115 +752,139 @@ async fn handle_run(
         None
     };
 
-    if let Some(ref wd) = working_dir {
-        cfg.settings.record_recent_dir(wd);
-        let _ = save_config(cfg);
-    }
+    // 注意：`record_recent_dir` 与 `save_config` 刻意延后到账号解析成功之后才落盘。
+    // 若在此处提前写入，任何后续失败（无账号、无健康账号、账号不存在、区域探测失败）都会把一个
+    // 从未真正启动过 CLI 的目录污染进 `recent_dirs` 历史。
 
-    if browser {
-        // `--browser` 模式下传入 `None`，在子进程中清除 PAT 以使用本地浏览器登录态
-        let cli_bin = resolve_cli_bin(&cfg.settings, Region::Auto);
+    let (cli_bin, eff_region, key_opt) = if browser {
+        // `--browser` 模式下清除对应区域 PAT 以使用本地浏览器登录态（`--region cn` 走 `~/.qoder-cn`）
+        let cli_bin = resolve_cli_bin(&cfg.settings, region);
         if let Some(ref wd) = working_dir {
-            match lang {
-                Language::Zh => println!("正在目录 {} 中以本地浏览器登录启动 {}...", wd.display(), cli_bin),
-                Language::En => println!("Launching {} with local browser auth in {}...", cli_bin, wd.display()),
-            }
+            println!(
+                "{}",
+                lang.cli_launching_browser_in_dir(&cli_bin, &wd.display().to_string())
+            );
         }
-        let code = run_qodercli(&cli_bin, None, working_dir.as_deref(), &args)?;
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Ok(());
-    }
-
-    let (cli_bin, key) = if best {
+        (cli_bin, region, None)
+    } else if best {
         if cfg.accounts.is_empty() {
-            bail!("No accounts configured. Add one first with `qsw add`.");
+            bail!(lang.cli_err_no_accounts_configured());
         }
         let snapshots = refresh_snapshots(cfg, client, true).await?;
-        let winner = pick_best_account(&snapshots)
-            .context("No healthy non-exceeded account with remaining credits found")?;
-        let bin = resolve_cli_bin(&cfg.settings, winner.account.effective_region());
-        match (lang, working_dir.as_ref()) {
-            (Language::Zh, Some(wd)) => println!(
-                "正在目录 {} 中以剩余积分最多账号 '{}'（{} 积分）启动 {}...",
-                wd.display(),
-                winner.account.name,
-                format_credits(winner.remaining_credits()),
-                bin
+        let filtered: Vec<AccountSnapshot> = if region == Region::Auto {
+            snapshots
+        } else {
+            snapshots
+                .into_iter()
+                .filter(|s| s.account.effective_region() == region)
+                .collect()
+        };
+        let winner = pick_best_account(&filtered)
+            .context(lang.cli_err_no_healthy_account())?;
+        let reg = winner.account.effective_region();
+        let bin = resolve_cli_bin(&cfg.settings, reg);
+        let rem = format_credits(winner.remaining_credits());
+        match working_dir.as_ref() {
+            Some(wd) => println!(
+                "{}",
+                lang.cli_launching_best_in_dir(
+                    &bin,
+                    &winner.account.name,
+                    &rem,
+                    &wd.display().to_string()
+                )
             ),
-            (Language::En, Some(wd)) => println!(
-                "Launching {bin} with best account '{}' ({} credits remaining) in {}...",
-                winner.account.name,
-                format_credits(winner.remaining_credits()),
-                wd.display()
-            ),
-            (_, None) => println!(
-                "Launching {bin} with best account '{}' ({} credits remaining)...",
-                winner.account.name,
-                format_credits(winner.remaining_credits())
+            None => println!(
+                "{}",
+                lang.cli_launching_best(&bin, &winner.account.name, &rem)
             ),
         }
-        (bin, winner.account.key.clone())
+        (bin, reg, Some(winner.account.key.clone()))
     } else if let Some(n) = name {
-        let acc = find_account(cfg, &n)
-            .with_context(|| format!("Account '{n}' not found"))?;
-        let bin = resolve_cli_bin(&cfg.settings, acc.effective_region());
+        let acc = ensure_resolved_region(cfg, client, &n).await?;
+        let reg = acc.effective_region();
+        let bin = resolve_cli_bin(&cfg.settings, reg);
         if let Some(ref wd) = working_dir {
-            match lang {
-                Language::Zh => println!("正在目录 {} 中以账号 '{}' 启动 {}...", wd.display(), acc.name, bin),
-                Language::En => println!("Launching {bin} with account '{}' in {}...", acc.name, wd.display()),
-            }
+            println!(
+                "{}",
+                lang.cli_launching_account(&bin, &acc.name, &wd.display().to_string())
+            );
         }
-        (bin, acc.key.clone())
+        (bin, reg, Some(acc.key))
     } else {
-        bail!("Specify an account name, `--best`, or `--browser`.");
+        bail!(lang.cli_err_run_needs_target());
     };
 
-    let code = run_qodercli(&cli_bin, Some(&key), working_dir.as_deref(), &args)?;
+    // 仅当 `run_qodercli` 真正成功 spawn 后再写入 `recent_dirs`，避免不存在命令或非法参数污染历史
+    let code = run_qodercli(
+        &cli_bin,
+        eff_region,
+        key_opt.as_deref(),
+        working_dir.as_deref(),
+        &args,
+        || {
+            if let Some(ref wd) = working_dir {
+                cfg.settings.record_recent_dir(wd);
+                let _ = save_config(cfg);
+            }
+        },
+    )?;
     if code != 0 {
         std::process::exit(code);
     }
     Ok(())
 }
 
-// 处理 `qsw env`：输出供当前 Shell 求值的环境变量设置或清除语句
-fn handle_env(
-    cfg: &AppConfig,
+// 处理 `qsw env`：按账号区域或 `--region` 输出供当前 Shell 求值的环境变量设置或清除语句
+async fn handle_env(
+    cfg: &mut AppConfig,
+    client: &QoderClient,
     name: Option<String>,
     clear: bool,
+    region: RegionScope,
     shell: ShellKind,
 ) -> Result<()> {
     if clear {
-        println!("{}", format_env_snippet(None, shell));
+        println!("{}", format_env_snippet_for(region, None, shell));
         return Ok(());
     }
 
     if let Some(n) = name {
-        let acc = find_account(cfg, &n)
-            .with_context(|| format!("Account '{n}' not found"))?;
-        println!("{}", format_env_snippet(Some(&acc.key), shell));
+        let acc = ensure_resolved_region(cfg, client, &n).await?;
+        println!(
+            "{}",
+            format_env_snippet_for(
+                RegionScope::from_region(acc.effective_region()),
+                Some(&acc.key),
+                shell
+            )
+        );
         return Ok(());
     }
 
-    // 未传别名且未传 `--clear` 时，读取当前 User 级持久令牌用于同步到本终端会话
-    let user_tok = read_user_persistent_token().ok().flatten();
-    println!("{}", format_env_snippet(user_tok.as_deref(), shell));
+    // 未传别名且未传 `--clear` 时，读取双区域 User 级持久令牌用于一次性同步到本终端会话
+    let user_tokens = read_user_persistent_tokens().unwrap_or_default();
+    println!("{}", format_env_sync_snippets(&user_tokens, shell));
     Ok(())
 }
 
 // 处理 `qsw init`：打印 Shell 包装脚本或向 PowerShell Profile 写入同步包装函数
-fn handle_init(shell: ShellKind, install: bool, profile_path: Option<PathBuf>) -> Result<()> {
+fn handle_init(
+    shell: ShellKind,
+    install: bool,
+    profile_path: Option<PathBuf>,
+    lang: Language,
+) -> Result<()> {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("qsw"));
     if install {
         if shell != ShellKind::PowerShell {
-            bail!("`--install` is only supported for PowerShell profiles; run `qsw init {shell:?}` and source the output in your shell rc.");
+            bail!(lang.cli_err_install_powershell_only(&format!("{shell:?}")));
         }
         let updated = install_powershell_profile(&exe_path, profile_path.as_deref())?;
         for path in updated {
-            println!("Installed qsw shell wrapper into: {}", path.display());
+            println!("{}", lang.cli_init_installed(&path.display().to_string()));
         }
-        println!("Reload your profile with `. $PROFILE` or restart PowerShell to activate.");
+        println!("{}", lang.cli_init_reload_hint());
         return Ok(());
     }
 
@@ -793,17 +898,10 @@ fn handle_lang(cfg: &mut AppConfig, language: Option<Language>) -> Result<()> {
         Some(new_lang) => {
             cfg.settings.language = new_lang;
             save_config(cfg)?;
-            match new_lang {
-                Language::Zh => println!("已将默认界面语言切换为：中文 (zh)"),
-                Language::En => println!("Default UI language set to: English (en)"),
-            }
+            println!("{}", new_lang.cli_lang_saved());
         }
         None => {
-            let current = cfg.settings.language;
-            match current {
-                Language::Zh => println!("当前默认界面语言：中文 (zh)。可通过 `qsw lang en` 切换为英文。"),
-                Language::En => println!("Current default UI language: English (en). Run `qsw lang zh` to switch to Chinese."),
-            }
+            println!("{}", cfg.settings.language.cli_lang_current());
         }
     }
     Ok(())
@@ -817,12 +915,10 @@ async fn handle_update(
     force: bool,
     lang: Language,
 ) -> Result<()> {
-    match (lang, version.as_deref()) {
-        (Language::Zh, None) => println!("正在从 GitHub Releases 检查更新（当前版本 v{CURRENT_VERSION}）..."),
-        (Language::En, None) => println!("Checking GitHub Releases for updates (current v{CURRENT_VERSION})..."),
-        (Language::Zh, Some(v)) => println!("正在查询指定版本 {v}（当前版本 v{CURRENT_VERSION}）..."),
-        (Language::En, Some(v)) => println!("Looking up release {v} (current v{CURRENT_VERSION})..."),
-    }
+    println!(
+        "{}",
+        lang.cli_update_checking(CURRENT_VERSION, version.as_deref())
+    );
 
     let res = check_update(version.as_deref(), cfg.settings.timeout_secs).await?;
     let published = res
@@ -832,38 +928,23 @@ async fn handle_update(
         .map(|s| format!(" ({s})"))
         .unwrap_or_default();
 
-    match lang {
-        Language::Zh => {
-            println!("当前版本 : v{}", res.current_version);
-            println!("目标版本 : {}{}", res.release.tag_name, published);
-            println!("发布页面 : {}", res.release.html_url);
-        }
-        Language::En => {
-            println!("Current  : v{}", res.current_version);
-            println!("Target   : {}{}", res.release.tag_name, published);
-            println!("Release  : {}", res.release.html_url);
-        }
-    }
+    println!(
+        "{}",
+        lang.cli_update_summary(
+            &res.current_version,
+            &res.release.tag_name,
+            &published,
+            &res.release.html_url
+        )
+    );
 
     if version.is_none() && !res.has_update && !force {
-        match lang {
-            Language::Zh => println!("当前已是最新版本（如需强制重装可追加 `--force`）。"),
-            Language::En => println!("Already up to date (pass `--force` to reinstall)."),
-        }
+        println!("{}", lang.cli_update_already_latest());
         return Ok(());
     }
 
     if version.is_some() && res.release.version == CURRENT_VERSION && !force {
-        match lang {
-            Language::Zh => println!(
-                "当前已处于目标版本 {}（如需强制重装可追加 `--force`）。",
-                res.release.tag_name
-            ),
-            Language::En => println!(
-                "Already running target version {} (pass `--force` to reinstall).",
-                res.release.tag_name
-            ),
-        }
+        println!("{}", lang.cli_update_already_target(&res.release.tag_name));
         return Ok(());
     }
 
@@ -885,59 +966,72 @@ async fn handle_update(
     }
 
     if check_only {
-        match lang {
-            Language::Zh => {
-                if let Some(v) = version.as_deref() {
-                    println!("提示: 执行 `qsw update --version {v}` 即可下载并安装。");
-                } else {
-                    println!("提示: 发现新版本 {}，执行 `qsw update` 即可在线更新。", res.release.tag_name);
-                }
-            }
-            Language::En => {
-                if let Some(v) = version.as_deref() {
-                    println!("Run `qsw update --version {v}` to download and install.");
-                } else {
-                    println!("Update {} is available. Run `qsw update` to install.", res.release.tag_name);
-                }
-            }
+        match version.as_deref() {
+            Some(v) => println!("{}", lang.cli_update_install_version_hint(v)),
+            None => println!("{}", lang.cli_update_available_hint(&res.release.tag_name)),
         }
         return Ok(());
     }
 
     let installed_path =
         download_and_install_update(&res.release, cfg.settings.timeout_secs, lang).await?;
-    match lang {
-        Language::Zh => println!(
-            "{} 已更新至 {} ({})",
-            "OK".green().bold(),
-            res.release.tag_name,
-            installed_path.display()
-        ),
-        Language::En => println!(
-            "{} Updated to {} ({})",
-            "OK".green().bold(),
-            res.release.tag_name,
-            installed_path.display()
-        ),
-    }
+    println!(
+        "{}",
+        lang.cli_update_done(&res.release.tag_name, &installed_path.display().to_string())
+    );
 
     Ok(())
 }
 
-// 处理 `qsw status`：汇总当前生效认证源优先级（process_env > user_env > local_browser）与环境变量同步状态
-fn handle_status(cfg: &AppConfig, verify_cli: bool, json_out: bool, lang: Language) -> Result<()> {
-    let process_token = read_process_token();
-    let user_token = read_user_persistent_token().ok().flatten();
+// 构造单区域环境变量与认证源状态摘要视图（供 `qsw status` 文本与 JSON 共用）
+fn build_region_status_view(
+    cfg: &AppConfig,
+    env_key: &str,
+    process_token: Option<&str>,
+    user_token: Option<&str>,
+    cli_status: Option<std::result::Result<serde_json::Value, String>>,
+) -> serde_json::Value {
+    let process_account = process_token.and_then(|t| find_by_key(cfg, t)).map(|a| a.name.clone());
+    let user_account = user_token.and_then(|t| find_by_key(cfg, t)).map(|a| a.name.clone());
+    let effective_source = if process_token.is_some() {
+        "process_env"
+    } else if user_token.is_some() {
+        "user_env"
+    } else {
+        "local_browser"
+    };
+    let cli_json = match cli_status {
+        Some(Ok(v)) => json!({"ok": true, "data": v}),
+        Some(Err(e)) => json!({"ok": false, "error": e}),
+        None => serde_json::Value::Null,
+    };
+    json!({
+        "env_key": env_key,
+        "effective_source": effective_source,
+        "process_token_set": process_token.is_some(),
+        "process_masked_key": process_token.map(mask_key),
+        "process_account": process_account,
+        "user_token_set": user_token.is_some(),
+        "user_masked_key": user_token.map(mask_key),
+        "user_account": user_account,
+        "synced": process_token == user_token,
+        "cli_status": cli_json,
+    })
+}
 
-    let process_account = process_token
-        .as_deref()
-        .and_then(|t| find_by_key(cfg, t))
-        .map(|a| a.name.clone());
-    let user_account = user_token
-        .as_deref()
-        .and_then(|t| find_by_key(cfg, t))
-        .map(|a| a.name.clone());
-
+// 打印单区域可读状态块
+fn print_region_status(
+    cfg: &AppConfig,
+    region: Region,
+    process_token: Option<&str>,
+    user_token: Option<&str>,
+    cli_status: Option<&std::result::Result<serde_json::Value, String>>,
+    cli_bin: &str,
+    lang: Language,
+) -> Result<()> {
+    let env_key = region.env_token_key();
+    let process_account = process_token.and_then(|t| find_by_key(cfg, t)).map(|a| a.name.as_str());
+    let user_account = user_token.and_then(|t| find_by_key(cfg, t)).map(|a| a.name.as_str());
     let effective_source = if process_token.is_some() {
         "process_env"
     } else if user_token.is_some() {
@@ -946,179 +1040,212 @@ fn handle_status(cfg: &AppConfig, verify_cli: bool, json_out: bool, lang: Langua
         "local_browser"
     };
 
-    let cli_status = if verify_cli {
-        Some(
-            query_qodercli_status(&cfg.settings.cli_bin, None)
-                .map_err(|e| e.to_string()),
+    let process_desc = lang.cli_status_token_desc(
+        process_token,
+        process_account,
+        &process_token.map(mask_key).unwrap_or_default(),
+    );
+    let user_desc = lang.cli_status_token_desc(
+        user_token,
+        user_account,
+        &user_token.map(mask_key).unwrap_or_default(),
+    );
+
+    print!(
+        "{}",
+        lang.cli_status_region_block(
+            region,
+            env_key,
+            effective_source,
+            &process_desc,
+            &user_desc,
+            process_token == user_token,
+            cli_bin,
+            cli_status,
         )
+    );
+    Ok(())
+}
+
+// 处理 `qsw status`：汇总国际版与国内版双区域当前生效认证源与环境变量同步状态
+fn handle_status(cfg: &AppConfig, verify_cli: bool, json_out: bool, lang: Language) -> Result<()> {
+    let proc_tokens = read_process_tokens();
+    let user_tokens = read_user_persistent_tokens().unwrap_or_default();
+
+    let glb_bin = resolve_cli_bin(&cfg.settings, Region::Global);
+    let cn_bin = resolve_cli_bin(&cfg.settings, Region::China);
+
+    let glb_cli_status = if verify_cli {
+        Some(query_qodercli_status(&glb_bin, Region::Global, None).map_err(|e| e.to_string()))
+    } else {
+        None
+    };
+    let cn_cli_status = if verify_cli && locate_cli_binary(&cn_bin).is_some() {
+        Some(query_qodercli_status(&cn_bin, Region::China, None).map_err(|e| e.to_string()))
     } else {
         None
     };
 
     if json_out {
-        let cli_json = match &cli_status {
-            Some(Ok(v)) => json!({"ok": true, "data": v}),
-            Some(Err(e)) => json!({"ok": false, "error": e}),
-            None => serde_json::Value::Null,
-        };
+        let glb_json = build_region_status_view(
+            cfg,
+            ENV_TOKEN_KEY,
+            proc_tokens.global.as_deref(),
+            user_tokens.global.as_deref(),
+            glb_cli_status,
+        );
+        let cn_json = build_region_status_view(
+            cfg,
+            ENV_CN_TOKEN_KEY,
+            proc_tokens.china.as_deref(),
+            user_tokens.china.as_deref(),
+            cn_cli_status,
+        );
+        // 保留顶层传统字段以便旧脚本兼容，同时通过 `global` / `china` 提供完整双区域状态
         let payload = json!({
             "language": lang.code(),
-            "effective_source": effective_source,
-            "process_token_set": process_token.is_some(),
-            "process_masked_key": process_token.as_deref().map(mask_key),
-            "process_account": process_account,
-            "user_token_set": user_token.is_some(),
-            "user_masked_key": user_token.as_deref().map(mask_key),
-            "user_account": user_account,
-            "synced": process_token == user_token,
-            "cli_status": cli_json,
+            "effective_source": glb_json["effective_source"],
+            "process_token_set": glb_json["process_token_set"],
+            "process_masked_key": glb_json["process_masked_key"],
+            "process_account": glb_json["process_account"],
+            "user_token_set": glb_json["user_token_set"],
+            "user_masked_key": glb_json["user_masked_key"],
+            "user_account": glb_json["user_account"],
+            "synced": glb_json["synced"],
+            "cli_status": glb_json["cli_status"],
+            "global": glb_json,
+            "china": cn_json,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
-    match lang {
-        Language::Zh => {
-            println!("当前生效认证源 : {effective_source}");
-            println!(
-                "进程级 PAT     : {}",
-                match (&process_token, &process_account) {
-                    (Some(t), Some(n)) => format!("{n} ({})", mask_key(t)),
-                    (Some(t), None) => format!("外部密钥 ({})", mask_key(t)),
-                    (None, _) => "<未设置>".to_string(),
-                }
-            );
-            println!(
-                "User 级 PAT    : {}",
-                match (&user_token, &user_account) {
-                    (Some(t), Some(n)) => format!("{n} ({})", mask_key(t)),
-                    (Some(t), None) => format!("外部密钥 ({})", mask_key(t)),
-                    (None, _) => "<未设置>".to_string(),
-                }
-            );
-            if process_token != user_token {
-                println!("同步状态       : 未同步（请重启终端或执行 `qsw init powershell --install`）");
-            } else {
-                println!("同步状态       : 已同步");
-            }
-            if let Some(res) = cli_status {
-                match res {
-                    Ok(val) => {
-                        println!("qodercli 状态  : {}", serde_json::to_string_pretty(&val)?);
-                    }
-                    Err(e) => {
-                        println!("qodercli 状态  : 失败 ({e})");
-                    }
-                }
-            }
-        }
-        Language::En => {
-            println!("Effective Auth Source : {effective_source}");
-            println!(
-                "Process Env Token     : {}",
-                match (&process_token, &process_account) {
-                    (Some(t), Some(n)) => format!("{n} ({})", mask_key(t)),
-                    (Some(t), None) => format!("external ({})", mask_key(t)),
-                    (None, _) => "<not set>".to_string(),
-                }
-            );
-            println!(
-                "User Persistent Token : {}",
-                match (&user_token, &user_account) {
-                    (Some(t), Some(n)) => format!("{n} ({})", mask_key(t)),
-                    (Some(t), None) => format!("external ({})", mask_key(t)),
-                    (None, _) => "<not set>".to_string(),
-                }
-            );
-            if process_token != user_token {
-                println!("Sync Status           : OUT OF SYNC (new terminal or `qsw init` needed)");
-            } else {
-                println!("Sync Status           : Synced");
-            }
-            if let Some(res) = cli_status {
-                match res {
-                    Ok(val) => {
-                        println!(
-                            "qodercli status       : {}",
-                            serde_json::to_string_pretty(&val)?
-                        );
-                    }
-                    Err(e) => {
-                        println!("qodercli status       : ERROR ({e})");
-                    }
-                }
-            }
-        }
-    }
+    print_region_status(
+        cfg,
+        Region::Global,
+        proc_tokens.global.as_deref(),
+        user_tokens.global.as_deref(),
+        glb_cli_status.as_ref(),
+        &glb_bin,
+        lang,
+    )?;
+    println!();
+    print_region_status(
+        cfg,
+        Region::China,
+        proc_tokens.china.as_deref(),
+        user_tokens.china.as_deref(),
+        cn_cli_status.as_ref(),
+        &cn_bin,
+        lang,
+    )?;
 
     Ok(())
 }
 
-// 处理 `qsw doctor`：依次检查配置文件、`qodercli` 可用性、双区 OpenAPI 连通性及指定账号的脱敏原始响应
+// 依据 `status -o json` 的返回值生成单行探针结论。
+//
+// 抽成纯函数以便单测覆盖「未登录必须与正常区分」这一回归点。
+fn doctor_probe_line(label: &str, val: &serde_json::Value, lang: Language) -> String {
+    let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("?");
+    // `qoderclicn status -o json` 在未登录时仍以退出码 0 返回
+    // `{"logged_in": false, "version": "..."}` 且不含 `auth_source`，
+    // 因此必须显式校验 `logged_in` 布尔，不能仅凭「命令成功 + JSON 可解析」判定为正常。
+    if val.get("logged_in").and_then(|v| v.as_bool()) == Some(false) {
+        return lang.cli_doctor_probe_not_logged_in(label, ver);
+    }
+    let auth = val
+        .get("auth_source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    let user = val
+        .get("email")
+        .or_else(|| val.get("username"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    lang.cli_doctor_probe_line(label, ver, auth, user)
+}
+
+// 检查并打印单个区域 CLI 二进制定位与状态探针结果
+fn probe_cli_binary_doctor(label: &str, cli_bin: &str, region: Region, lang: Language) {
+    let located = locate_cli_binary(cli_bin)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "NOT FOUND".to_string());
+    println!("{}", lang.cli_doctor_bin_line(label, cli_bin, &located));
+
+    if located == "NOT FOUND" {
+        return;
+    }
+
+    match query_qodercli_status(cli_bin, region, None) {
+        Ok(val) => println!("{}", doctor_probe_line(label, &val, lang)),
+        Err(e) => {
+            println!("{}", lang.cli_doctor_probe_failed(label, &e.to_string()));
+        }
+    }
+}
+
+// 处理 `qsw doctor`：依次检查配置文件、国际版/国内版 CLI 可用性、双区 OpenAPI 连通性及指定账号的脱敏原始响应
 async fn handle_doctor(
     cfg: &AppConfig,
     client: &QoderClient,
     name: Option<String>,
     raw: bool,
+    lang: Language,
 ) -> Result<()> {
     let cfg_file = config_path()?;
-    println!("Config Path   : {} (exists: {})", cfg_file.display(), cfg_file.exists());
-    println!("Saved Accounts: {}", cfg.accounts.len());
+    println!(
+        "{}",
+        lang.cli_doctor_config_line(&cfg_file.display().to_string(), cfg_file.exists())
+    );
+    println!("{}", lang.cli_doctor_accounts_line(cfg.accounts.len()));
 
-    let cli_bin = &cfg.settings.cli_bin;
-    let located = locate_cli_binary(cli_bin)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "NOT FOUND on PATH".to_string());
-    println!("qodercli Bin  : {cli_bin} -> {located}");
-
-    match query_qodercli_status(cli_bin, None) {
-        Ok(val) => {
-            let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("?");
-            let auth = val
-                .get("auth_source")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            let user = val
-                .get("email")
-                .or_else(|| val.get("username"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("-");
-            println!("qodercli Probe: OK (version={ver}, auth_source={auth}, user={user})");
-        }
-        Err(e) => {
-            println!("qodercli Probe: FAILED ({e})");
-        }
-    }
+    let glb_bin = resolve_cli_bin(&cfg.settings, Region::Global);
+    let cn_bin = resolve_cli_bin(&cfg.settings, Region::China);
+    probe_cli_binary_doctor("qodercli  (GLB)", &glb_bin, Region::Global, lang);
+    probe_cli_binary_doctor("qoderclicn (CN)", &cn_bin, Region::China, lang);
 
     let (glb_probe, cn_probe) = tokio::join!(
         client.probe_endpoint(Region::Global.base_url()),
         client.probe_endpoint(Region::China.base_url())
     );
     println!(
-        "Global API    : {} -> {}",
-        Region::Global.base_url(),
-        match glb_probe {
-            Ok(code) => format!("reachable (probe HTTP {code})"),
-            Err(e) => format!("unreachable ({e})"),
-        }
+        "{}",
+        lang.cli_doctor_endpoint_line(
+            match lang {
+                Language::Zh => "国际版 API",
+                Language::En => "Global API",
+            },
+            Region::Global.base_url(),
+            glb_probe
+        )
     );
     println!(
-        "China API     : {} -> {}",
-        Region::China.base_url(),
-        match cn_probe {
-            Ok(code) => format!("reachable (probe HTTP {code})"),
-            Err(e) => format!("unreachable ({e})"),
-        }
+        "{}",
+        lang.cli_doctor_endpoint_line(
+            match lang {
+                Language::Zh => "国内版 API",
+                Language::En => "China API",
+            },
+            Region::China.base_url(),
+            cn_probe
+        )
     );
 
     let target_account = match name {
         Some(n) => Some(
             find_account(cfg, &n)
-                .with_context(|| format!("Account '{n}' not found"))?
+                .with_context(|| lang.cli_err_account_not_found(&n))?
                 .clone(),
         ),
         None if raw => {
-            let active_key = read_process_token().or_else(|| read_user_persistent_token().ok().flatten());
+            let proc_tokens = read_process_tokens();
+            let user_tokens = read_user_persistent_tokens().unwrap_or_default();
+            let active_key = proc_tokens
+                .global
+                .or(proc_tokens.china)
+                .or(user_tokens.global)
+                .or(user_tokens.china);
             active_key
                 .as_deref()
                 .and_then(|k| find_by_key(cfg, k))
@@ -1129,7 +1256,10 @@ async fn handle_doctor(
     };
 
     if let Some(acc) = target_account {
-        println!("\nAccount Diagnostics: '{}' ({})", acc.name, mask_key(&acc.key));
+        println!(
+            "{}",
+            lang.cli_doctor_account_title(&acc.name, &mask_key(&acc.key))
+        );
         let endpoints: Vec<String> = if let Some(custom) = &acc.base_url {
             vec![custom.clone()]
         } else {
@@ -1147,34 +1277,107 @@ async fn handle_doctor(
             let diag = client.fetch_raw_diagnostics(&ep, &acc.key).await;
             println!("  Endpoint: {}", diag.base_url);
             println!(
-                "    POST /api/v1/jobToken/exchange -> status={:?} err={:?}",
-                diag.exchange_status, diag.exchange_error
+                "{}",
+                lang.cli_doctor_api_line(
+                    "POST /api/v1/jobToken/exchange",
+                    diag.exchange_status,
+                    diag.exchange_error.as_deref()
+                )
             );
             if raw {
                 if let Some(b) = &diag.exchange_body {
-                    println!("      body: {}", serde_json::to_string_pretty(b)?);
+                    println!(
+                        "{}",
+                        lang.cli_doctor_body_line(&serde_json::to_string_pretty(b)?)
+                    );
                 }
             }
             println!(
-                "    GET  /api/v2/quota/usage       -> status={:?} err={:?}",
-                diag.quota_status, diag.quota_error
+                "{}",
+                lang.cli_doctor_api_line(
+                    "GET  /api/v2/quota/usage",
+                    diag.quota_status,
+                    diag.quota_error.as_deref()
+                )
             );
             if raw {
                 if let Some(b) = &diag.quota_body {
-                    println!("      body: {}", serde_json::to_string_pretty(b)?);
+                    println!(
+                        "{}",
+                        lang.cli_doctor_body_line(&serde_json::to_string_pretty(b)?)
+                    );
                 }
             }
             println!(
-                "    GET  /api/v1/userinfo          -> status={:?} err={:?}",
-                diag.userinfo_status, diag.userinfo_error
+                "{}",
+                lang.cli_doctor_api_line(
+                    "GET  /api/v1/userinfo",
+                    diag.userinfo_status,
+                    diag.userinfo_error.as_deref()
+                )
             );
             if raw {
                 if let Some(b) = &diag.userinfo_body {
-                    println!("      body: {}", serde_json::to_string_pretty(b)?);
+                    println!(
+                        "{}",
+                        lang.cli_doctor_body_line(&serde_json::to_string_pretty(b)?)
+                    );
                 }
             }
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P2-5 回归：`logged_in: false` 必须明确报告未登录，而不是显示「正常」。
+    #[test]
+    fn doctor_probe_reports_not_logged_in_when_cli_says_so() {
+        // qoderclicn 未登录时的真实返回：退出码 0、无 auth_source、无 email
+        let val = json!({"logged_in": false, "version": "1.1.106"});
+
+        for lang in [Language::Zh, Language::En] {
+            let line = doctor_probe_line("qoderclicn (CN)", &val, lang);
+            assert!(
+                !line.contains("正常") && !line.contains("OK"),
+                "must not report OK when logged_in is false, got: {line}"
+            );
+            assert!(
+                line.contains("未登录") || line.contains("NOT LOGGED IN"),
+                "must explicitly report not-logged-in, got: {line}"
+            );
+            assert!(
+                line.contains("1.1.106"),
+                "must still surface the version, got: {line}"
+            );
+        }
+    }
+
+    /// P2-5：`logged_in: true` 仍应报告正常并展示认证源与用户。
+    #[test]
+    fn doctor_probe_reports_ok_when_logged_in() {
+        let val = json!({
+            "logged_in": true,
+            "version": "1.1.106",
+            "auth_source": "env",
+            "email": "user@example.com"
+        });
+        let line = doctor_probe_line("qodercli  (GLB)", &val, Language::Zh);
+        assert!(line.contains("正常"), "expected OK line, got: {line}");
+        assert!(line.contains("auth_source=env"), "got: {line}");
+        assert!(line.contains("user@example.com"), "got: {line}");
+    }
+
+    /// P2-5：缺失 `logged_in` 字段时保持既有行为（不误判为未登录）。
+    #[test]
+    fn doctor_probe_without_logged_in_field_keeps_ok_behavior() {
+        let val = json!({"version": "1.1.106", "auth_source": "browser"});
+        let line = doctor_probe_line("qodercli  (GLB)", &val, Language::En);
+        assert!(line.contains("OK"), "expected OK line, got: {line}");
+        assert!(line.contains("auth_source=browser"), "got: {line}");
+    }
 }

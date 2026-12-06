@@ -1,7 +1,8 @@
-//! `qodercli` 外部进程调度与状态探针模块。
+//! `qodercli` / `qoderclicn` 外部进程调度与状态探针模块。
 //!
-//! 负责按服务区域解析 `qodercli` 可执行文件路径、在隔离作用域内注入或清除
-//! `QODER_PERSONAL_ACCESS_TOKEN` 启动子进程，以及调用 `qodercli status -o json` 校验登录态。
+//! 负责按账号服务区域解析对应的国际版（`qodercli`）或国内版（`qoderclicn`）可执行文件路径、
+//! 在隔离作用域内注入或清除对应区域的 PAT 环境变量（`QODER_PERSONAL_ACCESS_TOKEN` /
+//! `QODERCN_PERSONAL_ACCESS_TOKEN`）启动子进程，以及调用 `status -o json` 校验登录态。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,10 +11,29 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use crate::env_switch::ENV_TOKEN_KEY;
+use crate::env_switch::ALL_ENV_TOKEN_KEYS;
+use crate::i18n::Language;
 use crate::models::{clean_path_display, AppSettings, Region};
 
-/// 根据目标服务区域与工具设置解析应调用的 `qodercli` 命令名或路径（国内版优先使用 `cn_cli_bin`）。
+// 国内版 Qoder CLI 默认可执行命令名
+const DEFAULT_CN_CLI_BIN: &str = "qoderclicn";
+
+// 检查标准安装目录 `~/.qoder/bin/qodercli` 或 `~/.qoder-cn/bin/qoderclicn` 下的兜底可执行文件
+fn default_home_cli_path(dot_dir: &str, bin_name: &str) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let exe_name = if cfg!(windows) {
+        format!("{bin_name}.exe")
+    } else {
+        bin_name.to_string()
+    };
+    let candidate = home.join(dot_dir).join("bin").join(bin_name).join(exe_name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// 根据目标服务区域与工具设置解析应调用的 CLI 命令名或路径。
+///
+/// - 国内版（`Region::China`）：优先使用配置 `cn_cli_bin`，其次使用 `qoderclicn`（支持 PATH 与 `~/.qoder-cn` 兜底路径）；
+/// - 国际版 / 自动（`Global` / `Auto`）：使用 `cli_bin`（默认 `qodercli`，支持 PATH 与 `~/.qoder` 兜底路径）。
 pub fn resolve_cli_bin(settings: &AppSettings, region: Region) -> String {
     if region == Region::China {
         if let Some(cn_bin) = settings
@@ -24,31 +44,132 @@ pub fn resolve_cli_bin(settings: &AppSettings, region: Region) -> String {
         {
             return cn_bin.to_string();
         }
+        if locate_cli_binary(DEFAULT_CN_CLI_BIN).is_some() {
+            return DEFAULT_CN_CLI_BIN.to_string();
+        }
+        if let Some(fallback) = default_home_cli_path(".qoder-cn", DEFAULT_CN_CLI_BIN) {
+            return clean_path_display(&fallback);
+        }
+        return DEFAULT_CN_CLI_BIN.to_string();
+    }
+
+    if settings.cli_bin.trim() != "qodercli" || locate_cli_binary(&settings.cli_bin).is_some() {
+        return settings.cli_bin.clone();
+    }
+    if let Some(fallback) = default_home_cli_path(".qoder", "qodercli") {
+        return clean_path_display(&fallback);
     }
     settings.cli_bin.clone()
 }
 
-// 构造外部命令；Windows 下 npm 等安装的 `.cmd`/`.bat` 包装脚本必须通过 `cmd /C` 调用才能正常执行
+#[cfg(windows)]
+fn is_windows_runnable_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "exe" | "com" | "cmd" | "bat"
+            )
+        })
+}
+
+fn pick_binary_candidate(candidates: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(runnable) = candidates.iter().find(|p| is_windows_runnable_ext(p)) {
+            return Some(runnable.clone());
+        }
+    }
+    candidates.first().cloned()
+}
+
+// 构造外部命令。
+//
+// Windows 下 npm 等安装的 `.cmd` / `.bat` 包装脚本无法被 `CreateProcessW` 直接执行，必须借助
+// `cmd.exe`。此处**不再**手工拼接 `cmd /C <bin> <args...>`：该写法会把参数交给 `cmd` 二次解析，
+// 导致 `&` `|` `>` `<` `^` `%` 等元字符被解释为命令分隔符、重定向或变量展开（命令注入 / 写文件）。
+//
+// 当配置或默认命令为裸名称（如 `qodercli` / `mockbare`）且真实入口是 `.cmd`/`.bat` 时，先通过
+// `locate_cli_binary` 解析出带扩展名的真实路径，再直接 `Command::new(resolved)`：Rust 标准库自
+// CVE-2024-24576 修复起已内置批处理参数安全转义，并对含换行等无法安全表示的参数返回 `InvalidInput`。
 fn build_command(cli_bin: &str, args: &[String]) -> Command {
-    let lower = cli_bin.to_lowercase();
-    if cfg!(windows) && (lower.ends_with(".cmd") || lower.ends_with(".bat")) {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(cli_bin).args(args);
-        cmd
-    } else {
-        let mut cmd = Command::new(cli_bin);
-        cmd.args(args);
-        cmd
+    #[cfg(windows)]
+    let resolved = {
+        let direct = Path::new(cli_bin);
+        if direct.is_file() && is_windows_runnable_ext(direct) {
+            direct.to_path_buf()
+        } else {
+            locate_cli_binary(cli_bin).unwrap_or_else(|| PathBuf::from(cli_bin))
+        }
+    };
+    #[cfg(not(windows))]
+    let resolved = PathBuf::from(cli_bin);
+
+    let mut cmd = Command::new(resolved);
+    cmd.args(args);
+    cmd
+}
+
+// 为交互式启动（`qsw run`）施加跨区域 PAT 隔离：
+// 先移除父进程继承来的双区域变量，再仅在确有令牌时注入目标区域变量。
+//
+// `token` 为 `None`（`--browser`）时两个变量都不存在，从而回退到本地浏览器登录态。
+fn apply_run_token_env(cmd: &mut Command, region: Region, token: Option<&str>) {
+    for key in ALL_ENV_TOKEN_KEYS {
+        cmd.env_remove(key);
+    }
+    if let Some(tok) = token {
+        cmd.env(region.env_token_key(), tok);
     }
 }
 
-/// 继承当前终端标准输入输出并交互式启动 `qodercli`，仅对本次子进程作用域覆盖或清除 PAT 令牌，并可选指定工作目录。
-pub fn run_qodercli(
+// 为状态探测（`status -o json`）施加跨区域 PAT 隔离，三态语义见 [`query_qodercli_status`]。
+fn apply_probe_token_env(
+    cmd: &mut Command,
+    region: Region,
+    token_override: Option<Option<&str>>,
+) {
+    match token_override {
+        // 继承当前进程环境：仍显式移除非目标区域变量，避免另一区域 PAT 干扰本次探测
+        None => {
+            for key in ALL_ENV_TOKEN_KEYS {
+                if key != region.env_token_key() {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+        // 先清空双区域变量，再仅注入目标区域的指定 PAT
+        Some(Some(tok)) => {
+            for key in ALL_ENV_TOKEN_KEYS {
+                cmd.env_remove(key);
+            }
+            cmd.env(region.env_token_key(), tok);
+        }
+        // 先清空双区域变量，使本次探测回退到本地浏览器认证
+        Some(None) => {
+            for key in ALL_ENV_TOKEN_KEYS {
+                cmd.env_remove(key);
+            }
+        }
+    }
+}
+
+/// 继承当前终端标准输入输出并交互式启动 `qodercli`/`qoderclicn`，按区域隔离注入或清除 PAT 令牌，并可选指定工作目录。
+///
+/// 仅当外部进程真正 `spawn()` 成功后才触发 `on_spawned` 回调（用于把工作目录记入 `recent_dirs`，
+/// 避免命令不存在或参数无效导致启动失败时污染历史列表）。
+pub fn run_qodercli<F>(
     cli_bin: &str,
+    region: Region,
     token: Option<&str>,
     working_dir: Option<&Path>,
     extra_args: &[String],
-) -> Result<i32> {
+    on_spawned: F,
+) -> Result<i32>
+where
+    F: FnOnce(),
+{
     let mut cmd = build_command(cli_bin, extra_args);
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -64,34 +185,35 @@ pub fn run_qodercli(
         cmd.current_dir(dir);
     }
 
-    match token {
-        Some(tok) => {
-            // 仅对子进程注入指定账号 PAT，不影响外部全局环境
-            cmd.env(ENV_TOKEN_KEY, tok);
-        }
-        None => {
-            // 显式移除 PAT，使本次运行回退到 `~/.qoder` 本地浏览器登录态
-            cmd.env_remove(ENV_TOKEN_KEY);
-        }
-    }
+    apply_run_token_env(&mut cmd, region, token);
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to launch '{cli_bin}'. Is it installed and on PATH?"))?;
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidInput {
+            anyhow::anyhow!(
+                Language::effective().runner_err_invalid_batch_args(cli_bin, &err.to_string())
+            )
+        } else {
+            anyhow::Error::new(err).context(format!(
+                "Failed to launch '{cli_bin}'. Is it installed and on PATH?"
+            ))
+        }
+    })?;
+    on_spawned();
     let status = child
         .wait()
         .with_context(|| format!("Failed waiting for '{cli_bin}' process"))?;
     Ok(status.code().unwrap_or(1))
 }
 
-/// 调用 `qodercli status -o json` 查询 CLI 当前认证状态。
+/// 调用 `qodercli status -o json` / `qoderclicn status -o json` 查询 CLI 当前认证状态。
 ///
 /// `token_override` 为三态控制：
-/// - `None`：继承当前进程环境；
-/// - `Some(Some(tok))`：仅本次探测注入指定 PAT；
-/// - `Some(None)`：仅本次探测移除 PAT 以测试本地浏览器认证。
+/// - `None`：继承当前进程环境（但显式移除非目标区域 PAT，保证跨区域隔离）；
+/// - `Some(Some(tok))`：先清空双区域 PAT，再仅本次探测注入对应区域的指定 PAT；
+/// - `Some(None)`：先清空双区域 PAT，以测试本地浏览器认证。
 pub fn query_qodercli_status(
     cli_bin: &str,
+    region: Region,
     token_override: Option<Option<&str>>,
 ) -> Result<Value> {
     let args = vec![
@@ -100,15 +222,7 @@ pub fn query_qodercli_status(
         "json".to_string(),
     ];
     let mut cmd = build_command(cli_bin, &args);
-    match token_override {
-        None => {}
-        Some(Some(tok)) => {
-            cmd.env(ENV_TOKEN_KEY, tok);
-        }
-        Some(None) => {
-            cmd.env_remove(ENV_TOKEN_KEY);
-        }
-    }
+    apply_probe_token_env(&mut cmd, region, token_override);
 
     let output = cmd
         .output()
@@ -130,10 +244,27 @@ pub fn query_qodercli_status(
         .with_context(|| format!("Failed to parse JSON output from `{cli_bin} status -o json`"))
 }
 
-/// 查找 `cli_bin` 在本地文件系统或 `PATH` 中的实际可执行路径（用于 `qsw doctor` 诊断）。
+/// 查找 `cli_bin` 在本地文件系统或 `PATH` 中的实际可执行路径（用于 `qsw doctor` 诊断及裸命令名 `.cmd` 解析）。
 pub fn locate_cli_binary(cli_bin: &str) -> Option<PathBuf> {
-    // 若用户配置了直接文件路径且存在，则优先直接返回
     let direct = PathBuf::from(cli_bin);
+    #[cfg(windows)]
+    {
+        // Windows 若直接路径已是 `.exe`/`.cmd`/`.bat`/`.com` 则直接命中；
+        // 若用户传入无扩展名路径，优先补全可执行后缀后再回退原文件
+        if direct.is_file() && is_windows_runnable_ext(&direct) {
+            return Some(direct);
+        }
+        if cli_bin.contains('\\') || cli_bin.contains('/') {
+            for ext in ["exe", "com", "cmd", "bat"] {
+                let with_ext = PathBuf::from(format!("{cli_bin}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+            return direct.is_file().then_some(direct);
+        }
+    }
+    #[cfg(not(windows))]
     if direct.is_file() {
         return Some(direct);
     }
@@ -144,11 +275,13 @@ pub fn locate_cli_binary(cli_bin: &str) -> Option<PathBuf> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
+    let candidates: Vec<PathBuf> = stdout
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .filter(|line| !line.is_empty())
         .map(PathBuf::from)
+        .collect();
+    pick_binary_candidate(&candidates)
 }
 
 /// 规范化用户输入的目录字符串：去除空白与外层成对引号，并展开前导 `~` 为用户主目录。
@@ -458,5 +591,389 @@ mod tests {
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
         assert_eq!(names, vec!["Alpha", "zeta", ".git"]);
+    }
+
+    #[test]
+    fn resolve_cli_bin_selects_qoderclicn_for_china_and_honors_override() {
+        let mut settings = AppSettings::default();
+        let cn_bin = resolve_cli_bin(&settings, Region::China);
+        assert!(
+            cn_bin.to_lowercase().contains("qoderclicn"),
+            "expected qoderclicn for Region::China, got {cn_bin}"
+        );
+
+        let glb_bin = resolve_cli_bin(&settings, Region::Global);
+        assert!(
+            glb_bin.to_lowercase().contains("qodercli")
+                && !glb_bin.to_lowercase().contains("qoderclicn"),
+            "expected qodercli for Region::Global, got {glb_bin}"
+        );
+
+        settings.cn_cli_bin = Some(r"C:\custom\my-qodercn.exe".to_string());
+        assert_eq!(
+            resolve_cli_bin(&settings, Region::China),
+            r"C:\custom\my-qodercn.exe"
+        );
+    }
+
+    // === P2-1：Windows `.cmd` / `.bat` 参数不得被 `cmd` 二次解析 ===
+
+    // 在临时目录生成一个把收到的参数与关键环境变量回显到 stdout 的 `.cmd` 探针脚本。
+    //
+    // 刻意使用与真实 npm shim（`qodercli.cmd`）完全相同的 `%*` 转发语义：真实 shim 把 `%*`
+    // 原样交给 node，由 node 按命令行规则还原 argv。**不能**改用 `%~1` + `shift` 循环逐个回显，
+    // 因为 `%~1` 会先剥离引号，使 `echo A1=[a&b]` 这一行被 cmd 再次解析（`&` 变命令分隔符），
+    // 从而在探针内部制造出与被测代码无关的假失败。
+    #[cfg(windows)]
+    fn write_echo_probe_cmd(dir: &Path) -> PathBuf {
+        let path = dir.join("echo-probe.cmd");
+        let script = "@ECHO off\r\n\
+echo ENV_GLB=[%QODER_PERSONAL_ACCESS_TOKEN%]\r\n\
+echo ENV_CN=[%QODERCN_PERSONAL_ACCESS_TOKEN%]\r\n\
+echo ARGS=[%*]\r\n";
+        fs::write(&path, script).unwrap();
+        path
+    }
+
+    // 按 Windows 命令行（MSVCRT）规则把 `%*` 还原为 argv 列表，用于断言参数原样送达。
+    #[cfg(windows)]
+    fn parse_cmdline_argv(raw: &str) -> Vec<String> {
+        let mut argv = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut started = false;
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    // 反斜杠仅在紧邻引号时才起转义作用，此处统计连续反斜杠
+                    let mut slashes = 1;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        slashes += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        current.push_str(&"\\".repeat(slashes / 2));
+                        if slashes % 2 == 1 {
+                            current.push('"');
+                            chars.next();
+                        } else {
+                            in_quotes = !in_quotes;
+                            chars.next();
+                        }
+                    } else {
+                        current.push_str(&"\\".repeat(slashes));
+                    }
+                    started = true;
+                }
+                '"' => {
+                    in_quotes = !in_quotes;
+                    started = true;
+                }
+                ' ' | '\t' if !in_quotes => {
+                    if started {
+                        argv.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                other => {
+                    current.push(other);
+                    started = true;
+                }
+            }
+        }
+        if started {
+            argv.push(current);
+        }
+        argv
+    }
+
+    // 解析探针脚本输出中的 `ARGS=[...]` 行并还原为 argv
+    #[cfg(windows)]
+    fn parse_probe_args(stdout: &str) -> Vec<String> {
+        let raw = stdout
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix("ARGS=[")?;
+                let close = rest.rfind(']')?;
+                Some(rest[..close].to_string())
+            })
+            .expect("probe output must contain an ARGS=[...] line");
+        parse_cmdline_argv(&raw)
+    }
+
+    // 解析探针脚本输出中的 `ENV_GLB=[...]` / `ENV_CN=[...]` 行
+    #[cfg(windows)]
+    fn parse_probe_env(stdout: &str, tag: &str) -> Option<String> {
+        let prefix = format!("{tag}=[");
+        stdout.lines().find_map(|line| {
+            let rest = line.strip_prefix(&prefix)?;
+            let close = rest.rfind(']')?;
+            Some(rest[..close].to_string())
+        })
+    }
+
+    /// P2-1 回归：`&` `|` `>` `^` `%` 与含空格参数必须原样送达 `.cmd` 包装脚本，
+    /// 且不得因 `>` 重定向在当前目录产生 `y` 文件。
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_wrapper_receives_metacharacters_verbatim() {
+        let dir = tempdir().unwrap();
+        let probe = write_echo_probe_cmd(dir.path());
+        // 探针的 current_dir 指向临时目录：若 `>` 被 cmd 解释为重定向，文件会落在该目录
+        let run_cwd = dir.path().join("cwd");
+        fs::create_dir_all(&run_cwd).unwrap();
+
+        let args: Vec<String> = vec![
+            "--prompt".to_string(),
+            "a&b".to_string(),
+            "--prompt".to_string(),
+            "a|b".to_string(),
+            "--out".to_string(),
+            "x>y".to_string(),
+            "--caret".to_string(),
+            "a^b".to_string(),
+            "--pct".to_string(),
+            "100%PATH%".to_string(),
+            "--sp".to_string(),
+            "sp ace".to_string(),
+        ];
+
+        let mut cmd = build_command(&probe.to_string_lossy(), &args);
+        cmd.current_dir(&run_cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd.output().expect("failed to spawn .cmd probe");
+        let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+
+        assert_eq!(
+            parse_probe_args(&stdout),
+            args,
+            "arguments must reach the .cmd wrapper verbatim; stdout was:\n{stdout}"
+        );
+
+        // `x>y` 中的 `>` 绝不能被 cmd 当作重定向写文件
+        let leaked: Vec<String> = fs::read_dir(&run_cwd)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "metacharacters must not create files via redirection, found: {leaked:?}"
+        );
+    }
+
+    // === P1-1：跨区域 PAT 隔离 ===
+
+    // 用探针脚本验证子进程实际看到的环境变量。
+    //
+    // 父进程被显式注入双区域 PAT（模拟用户终端同时残留两个区域变量），
+    // 以确保修复不是依赖「父进程本来就没有另一个区域变量」这一侥幸前提。
+    //
+    // 关键：隔离逻辑通过调用生产代码 [`apply_run_token_env`] 施加，而非在测试里复写一份，
+    // 否则测试无法真正约束实现。
+    #[cfg(windows)]
+    fn probe_child_env(
+        probe: &Path,
+        region: Region,
+        token: Option<&str>,
+        parent_glb: &str,
+        parent_cn: &str,
+    ) -> (Option<String>, Option<String>) {
+        let mut cmd = build_command(&probe.to_string_lossy(), &[]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // 模拟父进程环境：两个区域变量都存在
+        cmd.env(ALL_ENV_TOKEN_KEYS[0], parent_glb);
+        cmd.env(ALL_ENV_TOKEN_KEYS[1], parent_cn);
+
+        apply_run_token_env(&mut cmd, region, token);
+
+        let out = cmd.output().expect("failed to spawn env probe");
+        let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+        (
+            parse_probe_env(&stdout, "ENV_GLB"),
+            parse_probe_env(&stdout, "ENV_CN"),
+        )
+    }
+
+    /// P1-1 回归：父进程同时存在双区域 PAT 时，目标区域子进程只应看到本区域 PAT，
+    /// 另一区域变量必须不存在；`--browser`（token 为 None）下两个变量都不存在。
+    #[cfg(windows)]
+    #[test]
+    fn run_qodercli_isolates_cross_region_pat_in_child() {
+        let dir = tempdir().unwrap();
+        let probe = write_echo_probe_cmd(dir.path());
+
+        // 国际版账号：只注入 QODER_PERSONAL_ACCESS_TOKEN，国内版变量必须消失
+        let (glb, cn) = probe_child_env(
+            &probe,
+            Region::Global,
+            Some("pt-global-target"),
+            "pt-global-parent",
+            "pt-cn-parent",
+        );
+        assert_eq!(glb.as_deref(), Some("pt-global-target"));
+        assert_eq!(cn.as_deref(), Some(""), "CN PAT must be absent for GLB run");
+
+        // 国内版账号：只注入 QODERCN_PERSONAL_ACCESS_TOKEN，国际版变量必须消失
+        let (glb, cn) = probe_child_env(
+            &probe,
+            Region::China,
+            Some("pt-cn-target"),
+            "pt-global-parent",
+            "pt-cn-parent",
+        );
+        assert_eq!(cn.as_deref(), Some("pt-cn-target"));
+        assert_eq!(glb.as_deref(), Some(""), "GLB PAT must be absent for CN run");
+
+        // `--browser` 模式：两个变量都必须不存在，回退到本地浏览器登录态
+        let (glb, cn) = probe_child_env(
+            &probe,
+            Region::Global,
+            None,
+            "pt-global-parent",
+            "pt-cn-parent",
+        );
+        assert_eq!(glb.as_deref(), Some(""), "GLB PAT must be absent in --browser");
+        assert_eq!(cn.as_deref(), Some(""), "CN PAT must be absent in --browser");
+    }
+
+    /// P1-1 回归：`query_qodercli_status` 三态覆盖都必须隔离另一区域 PAT。
+    #[cfg(windows)]
+    #[test]
+    fn query_status_token_override_isolates_cross_region_pat() {
+        let dir = tempdir().unwrap();
+        let probe = write_echo_probe_cmd(dir.path());
+        let probe_str = probe.to_string_lossy().to_string();
+
+        // 统一走生产代码 apply_probe_token_env，父进程双区域变量都存在
+        let probe_with = |region: Region, token_override: Option<Option<&str>>| {
+            let mut cmd = build_command(&probe_str, &[]);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd.env(ALL_ENV_TOKEN_KEYS[0], "pt-global-parent");
+            cmd.env(ALL_ENV_TOKEN_KEYS[1], "pt-cn-parent");
+            apply_probe_token_env(&mut cmd, region, token_override);
+            let out = cmd.output().expect("failed to spawn env probe");
+            String::from_utf8_lossy(&out.stdout).replace('\r', "")
+        };
+
+        // Some(Some(tok))：清空双变量后仅注入目标区域
+        let stdout = probe_with(Region::China, Some(Some("pt-cn-probe")));
+        assert_eq!(
+            parse_probe_env(&stdout, "ENV_CN").as_deref(),
+            Some("pt-cn-probe")
+        );
+        assert_eq!(parse_probe_env(&stdout, "ENV_GLB").as_deref(), Some(""));
+
+        // Some(None)：两个变量都必须被清空
+        let stdout = probe_with(Region::China, Some(None));
+        assert_eq!(parse_probe_env(&stdout, "ENV_GLB").as_deref(), Some(""));
+        assert_eq!(parse_probe_env(&stdout, "ENV_CN").as_deref(), Some(""));
+
+        // None（继承）：目标区域变量保留，非目标区域变量必须被显式移除
+        let stdout = probe_with(Region::Global, None);
+        assert_eq!(
+            parse_probe_env(&stdout, "ENV_GLB").as_deref(),
+            Some("pt-global-parent")
+        );
+        assert_eq!(
+            parse_probe_env(&stdout, "ENV_CN").as_deref(),
+            Some(""),
+            "non-target region PAT must be removed even when inheriting"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pick_binary_candidate_prefers_cmd_over_extensionless_shim() {
+        let shim_and_cmd = vec![
+            PathBuf::from(r"C:\npm\qodercli"),
+            PathBuf::from(r"C:\npm\qodercli.cmd"),
+        ];
+        assert_eq!(
+            pick_binary_candidate(&shim_and_cmd),
+            Some(PathBuf::from(r"C:\npm\qodercli.cmd"))
+        );
+
+        let exe_and_cmd = vec![
+            PathBuf::from(r"C:\qoder\qodercli.exe"),
+            PathBuf::from(r"C:\npm\qodercli.cmd"),
+        ];
+        assert_eq!(
+            pick_binary_candidate(&exe_and_cmd),
+            Some(PathBuf::from(r"C:\qoder\qodercli.exe"))
+        );
+
+        let direct_path_dir = tempdir().unwrap();
+        let shim_file = direct_path_dir.path().join("mocktool");
+        let cmd_file = direct_path_dir.path().join("mocktool.cmd");
+        fs::write(&shim_file, "#!/bin/sh\n").unwrap();
+        fs::write(&cmd_file, "@ECHO off\r\n").unwrap();
+        assert_eq!(
+            locate_cli_binary(&shim_file.to_string_lossy()),
+            Some(cmd_file)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_qodercli_on_spawned_fires_only_on_success_and_reports_invalid_batch_args() {
+        let dir = tempdir().unwrap();
+        let probe = write_echo_probe_cmd(dir.path());
+        let probe_str = probe.to_string_lossy().to_string();
+
+        // 1. 不存在的命令 -> 失败且不触发 on_spawned
+        let mut spawned_missing = false;
+        let missing_res = run_qodercli(
+            "definitely-missing-qsw-runner-binary",
+            Region::Global,
+            None,
+            Some(dir.path()),
+            &[],
+            || spawned_missing = true,
+        );
+        assert!(missing_res.is_err());
+        assert!(!spawned_missing, "on_spawned must not fire when spawn fails");
+
+        // 2. 含换行的批处理参数 -> 明确提示批处理控制字符错误，不提示检查 PATH，且不触发 on_spawned
+        let mut spawned_invalid = false;
+        let bad_args = vec!["--msg".to_string(), "line1\nline2".to_string()];
+        let bad_res = run_qodercli(
+            &probe_str,
+            Region::Global,
+            None,
+            Some(dir.path()),
+            &bad_args,
+            || spawned_invalid = true,
+        );
+        let bad_err = bad_res.expect_err("newline arg must fail").to_string();
+        assert!(!spawned_invalid, "on_spawned must not fire on InvalidInput");
+        assert!(
+            !bad_err.contains("Is it installed and on PATH?"),
+            "unexpected PATH hint on InvalidInput: {bad_err}"
+        );
+        assert!(
+            bad_err.contains("批处理") || bad_err.contains("batch script"),
+            "expected localized batch args error, got: {bad_err}"
+        );
+
+        // 3. 合法 `.cmd` 脚本 -> 返回 0 且触发 on_spawned
+        let mut spawned_ok = false;
+        let ok_res = run_qodercli(
+            &probe_str,
+            Region::Global,
+            Some("pt-ok"),
+            Some(dir.path()),
+            &["--ok".to_string()],
+            || spawned_ok = true,
+        );
+        assert_eq!(ok_res.unwrap(), 0);
+        assert!(spawned_ok, "on_spawned must fire when CLI actually spawns");
     }
 }

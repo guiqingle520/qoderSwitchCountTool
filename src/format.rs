@@ -10,8 +10,9 @@ use comfy_table::{modifiers::UTF8_ROUND_CORNERS, Cell, Color, ContentArrangement
 use owo_colors::OwoColorize;
 use serde::Serialize;
 
+use crate::env_switch::{ENV_CN_TOKEN_KEY, ENV_TOKEN_KEY};
 use crate::i18n::Language;
-use crate::models::{AccountSnapshot, FetchState, QuotaBucket};
+use crate::models::{AccountSnapshot, EnvTokenSet, FetchState, QuotaBucket};
 use crate::store::mask_key;
 
 /// 将浮点积分值格式化为带千位逗号的字符串（非有限或负值归零；接近整数时省略小数，否则保留 1 位小数）。
@@ -110,12 +111,11 @@ pub fn format_extra_buckets(
     }
 }
 
-/// 渲染 `qsw ls` 多账号积分表格及底部环境变量同步摘要。
+/// 渲染 `qsw ls` 多账号积分表格及底部双区域环境变量同步摘要。
 pub fn render_accounts_table(
     snapshots: &[AccountSnapshot],
-    has_process_override: bool,
-    user_token: Option<&str>,
-    process_token: Option<&str>,
+    process_tokens: &EnvTokenSet,
+    user_tokens: &EnvTokenSet,
     cfg_path: &str,
     lang: Language,
 ) -> String {
@@ -131,7 +131,7 @@ pub fn render_accounts_table(
     let mut err_count = 0usize;
 
     for snap in snapshots {
-        let active_eff = snap.is_active_effective(has_process_override);
+        let active_eff = snap.is_active_effective(process_tokens);
         // 状态列标记含义：`*` 当前生效，`U` User 级持久生效但被当前进程覆盖，`!` 接口异常，`~` 配额已超限
         let (st_text, st_color) = match &snap.state {
             FetchState::Err(_) => {
@@ -255,59 +255,34 @@ pub fn render_accounts_table(
     out.push_str(&table.to_string());
     out.push('\n');
 
-    // 汇总当前进程级与 User 级环境变量的匹配与同步状态
-    let active_summary = match (process_token, user_token, lang) {
-        (Some(p), Some(u), Language::Zh) if p == u => {
-            let name = snapshots
-                .iter()
-                .find(|s| s.account.key == p)
-                .map(|s| s.account.name.as_str())
-                .unwrap_or("外部密钥");
-            format!("当前生效: {name}（User 环境变量与当前终端已同步）")
-        }
-        (Some(p), Some(u), Language::En) if p == u => {
-            let name = snapshots
-                .iter()
-                .find(|s| s.account.key == p)
-                .map(|s| s.account.name.as_str())
-                .unwrap_or("external key");
-            format!("Active: {name} (User + current shell synced)")
-        }
-        (Some(p), _, Language::Zh) => {
-            let name = snapshots
-                .iter()
-                .find(|s| s.account.key == p)
-                .map(|s| s.account.name.as_str())
-                .unwrap_or("外部密钥");
-            format!("当前生效（进程覆盖）: {name} ({})", mask_key(p))
-        }
-        (Some(p), _, Language::En) => {
-            let name = snapshots
-                .iter()
-                .find(|s| s.account.key == p)
-                .map(|s| s.account.name.as_str())
-                .unwrap_or("external key");
-            format!("Active (process override): {name} ({})", mask_key(p))
-        }
-        (None, Some(u), Language::Zh) => {
-            let name = snapshots
-                .iter()
-                .find(|s| s.account.key == u)
-                .map(|s| s.account.name.as_str())
-                .unwrap_or("外部密钥");
-            format!("当前生效（User 环境变量）: {name} — 重开终端或执行 `qsw init powershell --install` 即可自动同步当前终端")
-        }
-        (None, Some(u), Language::En) => {
-            let name = snapshots
-                .iter()
-                .find(|s| s.account.key == u)
-                .map(|s| s.account.name.as_str())
-                .unwrap_or("external key");
-            format!("Active (User env): {name} — open a new shell or run `qsw init powershell --install` to sync current shell")
-        }
-        (None, None, Language::Zh) => "当前生效: 本地浏览器 (~/.qoder)".to_string(),
-        (None, None, Language::En) => "Active: Local Browser (~/.qoder)".to_string(),
-    };
+    // 汇总国际版与国内版两套进程级/User 级环境变量的匹配与同步状态
+    let mut active_lines = Vec::new();
+    if let Some(line) = format_region_active_line(
+        snapshots,
+        "GLB",
+        ENV_TOKEN_KEY,
+        process_tokens.global.as_deref(),
+        user_tokens.global.as_deref(),
+        lang,
+    ) {
+        active_lines.push(line);
+    }
+    if let Some(line) = format_region_active_line(
+        snapshots,
+        "CN",
+        ENV_CN_TOKEN_KEY,
+        process_tokens.china.as_deref(),
+        user_tokens.china.as_deref(),
+        lang,
+    ) {
+        active_lines.push(line);
+    }
+    if active_lines.is_empty() {
+        active_lines.push(match lang {
+            Language::Zh => "当前生效: 本地浏览器 (~/.qoder / ~/.qoder-cn)".to_string(),
+            Language::En => "Active: Local Browser (~/.qoder / ~/.qoder-cn)".to_string(),
+        });
+    }
 
     match lang {
         Language::Zh => {
@@ -318,7 +293,9 @@ pub fn render_accounts_table(
                 lang.credits_unit(),
                 cfg_path
             ));
-            out.push_str(&format!("{active_summary}\n"));
+            for line in active_lines {
+                out.push_str(&format!("{line}\n"));
+            }
             if err_count > 0 {
                 out.push_str("提示: 执行 `qsw doctor <别名> --raw` 可查看异常接口的脱敏原始响应。\n");
             }
@@ -331,7 +308,9 @@ pub fn render_accounts_table(
                 lang.credits_unit(),
                 cfg_path
             ));
-            out.push_str(&format!("{active_summary}\n"));
+            for line in active_lines {
+                out.push_str(&format!("{line}\n"));
+            }
             if err_count > 0 {
                 out.push_str("Tip: run `qsw doctor <name> --raw` to inspect failing endpoints.\n");
             }
@@ -339,6 +318,54 @@ pub fn render_accounts_table(
     }
 
     out
+}
+
+// 格式化单个区域环境变量的生效账号与同步提示
+fn format_region_active_line(
+    snapshots: &[AccountSnapshot],
+    region_tag: &str,
+    env_key: &str,
+    process_token: Option<&str>,
+    user_token: Option<&str>,
+    lang: Language,
+) -> Option<String> {
+    let find_name = |tok: &str, fallback: &str| -> String {
+        snapshots
+            .iter()
+            .find(|s| s.account.key == tok)
+            .map(|s| s.account.name.clone())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+
+    match (process_token, user_token, lang) {
+        (Some(p), Some(u), Language::Zh) if p == u => Some(format!(
+            "当前生效 [{region_tag} / {env_key}]: {}（User 环境变量与当前终端已同步）",
+            find_name(p, "外部密钥")
+        )),
+        (Some(p), Some(u), Language::En) if p == u => Some(format!(
+            "Active [{region_tag} / {env_key}]: {} (User + current shell synced)",
+            find_name(p, "external key")
+        )),
+        (Some(p), _, Language::Zh) => Some(format!(
+            "当前生效 [{region_tag} / {env_key}]（进程覆盖）: {} ({})",
+            find_name(p, "外部密钥"),
+            mask_key(p)
+        )),
+        (Some(p), _, Language::En) => Some(format!(
+            "Active [{region_tag} / {env_key}] (process override): {} ({})",
+            find_name(p, "external key"),
+            mask_key(p)
+        )),
+        (None, Some(u), Language::Zh) => Some(format!(
+            "当前生效 [{region_tag} / {env_key}]（User 环境变量）: {} — 重开终端或执行 `qsw init powershell --install` 即可自动同步当前终端",
+            find_name(u, "外部密钥")
+        )),
+        (None, Some(u), Language::En) => Some(format!(
+            "Active [{region_tag} / {env_key}] (User env): {} — open a new shell or run `qsw init powershell --install` to sync current shell",
+            find_name(u, "external key")
+        )),
+        (None, None, _) => None,
+    }
 }
 
 // `qsw ls --json` 单条账号序列化视图（仅输出脱敏密钥）
@@ -371,7 +398,7 @@ struct JsonListOutput<'a> {
 /// 将账号快照列表序列化为带密钥脱敏的格式化 JSON 字符串。
 pub fn render_accounts_json(
     snapshots: &[AccountSnapshot],
-    has_process_override: bool,
+    process_tokens: &EnvTokenSet,
 ) -> Result<String> {
     let mut total_remaining = 0.0;
     let views: Vec<JsonAccountView> = snapshots
@@ -391,7 +418,7 @@ pub fn render_accounts_json(
                 effective_region: s.account.effective_region(),
                 endpoint: s.account.effective_endpoint(),
                 note: s.account.note.as_deref(),
-                is_active_effective: s.is_active_effective(has_process_override),
+                is_active_effective: s.is_active_effective(process_tokens),
                 is_active_user: s.is_active_user,
                 is_active_process: s.is_active_process,
                 state,
