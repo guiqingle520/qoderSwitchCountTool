@@ -1,6 +1,29 @@
-# qsw
-
-Qoder CLI 多账号 Personal Access Token (PAT) 积分查看与切换工具，编译为单个独立可执行文件，支持 **国际版（`openapi.qoder.sh`）**、**国内版（`openapi.qoder.com.cn`）** 及 **自动识别（`auto`）**。
+<div align="center">
+  <p>
+    <img src="assets/logo.svg" alt="qsw logo" width="84" height="84" />
+  </p>
+  <h1>qsw (qoder-switch)</h1>
+  <p>
+    <strong>Qoder CLI 多账号 PAT 积分查看与切换工具</strong><br />
+    单文件零运行时依赖，支持国际版（<code>openapi.qoder.sh</code>）、国内版（<code>openapi.qoder.com.cn</code>）与 <code>auto</code> 自动识别 —— 集成实时并发 CLI 表格、交互式 TUI 面板、中英文双语界面（中文/EN）及 <code>qsw update</code> 一键在线更新。
+  </p>
+  <p>
+    <a href="https://github.com/guiqingle520/qoderSwitchCountTool/releases"><img src="https://img.shields.io/github/v/release/guiqingle520/qoderSwitchCountTool?label=release&color=6366f1" alt="Release" /></a>
+    <a href="https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/guiqingle520/qoderSwitchCountTool/package-windows.yml?branch=main&logo=github&label=Windows" alt="Windows CI" /></a>
+    <a href="https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-macos.yml"><img src="https://img.shields.io/github/actions/workflow/status/guiqingle520/qoderSwitchCountTool/package-macos.yml?branch=main&logo=github&label=macOS" alt="macOS CI" /></a>
+    <img src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" alt="Rust 2021" />
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-0ea5e9" alt="Platform" />
+    <img src="https://img.shields.io/badge/commands-17-10b981" alt="17 Commands" />
+    <a href="README.en.md"><img src="https://img.shields.io/badge/lang-English-f59e0b" alt="English README" /></a>
+  </p>
+  <p>
+    <a href="https://github.com/guiqingle520/qoderSwitchCountTool/releases/latest"><strong>▶ 下载最新版本</strong></a>
+    · <strong>简体中文</strong> | <a href="README.en.md">English</a>
+    · <a href="#快速开始">快速开始</a>
+    · <a href="#命令参考">命令参考</a>
+    · <a href="#tui-快捷键">TUI 快捷键</a>
+  </p>
+</div>
 
 ## 功能特性
 
