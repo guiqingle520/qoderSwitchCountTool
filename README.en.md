@@ -131,7 +131,7 @@ qsw use --best --region cn
 
 ### Windows PowerShell
 
-Install the auto-sync wrapper block into `$PROFILE` (idempotent) so `$env:QODER_PERSONAL_ACCESS_TOKEN` (Global `qodercli`) and `$env:QODERCN_PERSONAL_ACCESS_TOKEN` (China `qoderclicn`) update immediately in the current shell after `qsw use` / `qsw auto` / `qsw clear` or switching inside the TUI:
+Install the auto-sync block into `$PROFILE` (covering both Windows PowerShell 5.1 and PowerShell 7+ profiles when present, idempotent). Every new PowerShell terminal automatically syncs both PAT variables from Windows User Registry on startup (without restarting Orca / IDEs), and `$env:QODER_PERSONAL_ACCESS_TOKEN` (Global `qodercli`) and `$env:QODERCN_PERSONAL_ACCESS_TOKEN` (China `qoderclicn`) also update immediately after `qsw use` / `qsw auto` / `qsw clear` or switching inside the TUI:
 
 ```powershell
 qsw init powershell --install

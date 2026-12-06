@@ -266,15 +266,15 @@ qsw() {{
     }
 }
 
-/// 生成 PowerShell 包装函数：执行 `qsw` 后回读国际版与国内版 User 级环境变量并同步到当前会话，同时保留原始退出码。
+/// 生成 PowerShell 初始化与同步脚本：
+/// - 打开新 PowerShell 终端时立即从 Windows User 注册表同步双区域 PAT（无需重启 Orca / IDE）；
+/// - 每次执行 `qsw` 后再次同步两个环境变量，并保留原始退出码。
 pub fn powershell_init_script(exe_path: &Path) -> String {
-    // 由于子进程无法直接修改父终端进程的环境变量，通过包装函数在每次命令结束后同步两个 `$env:`
+    // 由于子进程无法直接修改父终端进程的环境变量，通过包装函数在启动终端与每次命令结束后同步两个 `$env:`
     let escaped = exe_path.to_string_lossy().replace('\'', "''");
     format!(
         r#"{MARKER_START}
-function qsw {{
-    & '{escaped}' @args
-    $__qsw_code = $LASTEXITCODE
+function __qsw_sync_env {{
     foreach ($__qsw_var in @('{ENV_TOKEN_KEY}', '{ENV_CN_TOKEN_KEY}')) {{
         $__qsw_user_tok = [Environment]::GetEnvironmentVariable($__qsw_var, 'User')
         if ([string]::IsNullOrEmpty($__qsw_user_tok)) {{
@@ -283,6 +283,12 @@ function qsw {{
             Set-Item "Env:$__qsw_var" $__qsw_user_tok
         }}
     }}
+}}
+__qsw_sync_env
+function qsw {{
+    & '{escaped}' @args
+    $__qsw_code = $LASTEXITCODE
+    __qsw_sync_env
     $global:LASTEXITCODE = $__qsw_code
 }}
 {MARKER_END}"#
@@ -340,7 +346,7 @@ pub fn install_powershell_profile(
             .join("Microsoft.PowerShell_profile.ps1");
 
         let mut list = Vec::new();
-        if ps5.exists() {
+        if cfg!(windows) || ps5.exists() {
             list.push(ps5.clone());
         }
         if ps7.exists() || ps7.parent().is_some_and(Path::exists) {
@@ -433,5 +439,26 @@ mod tests {
         assert!(once.contains("function qsw"));
         assert!(once.contains("QODER_PERSONAL_ACCESS_TOKEN"));
         assert!(once.contains("QODERCN_PERSONAL_ACCESS_TOKEN"));
+    }
+
+    #[test]
+    fn powershell_init_script_syncs_on_startup_and_after_qsw() {
+        let script = powershell_init_script(Path::new(r"C:\o'hare\bin\qsw.exe"));
+        assert!(script.contains("function __qsw_sync_env"));
+        assert!(script.contains(ENV_TOKEN_KEY));
+        assert!(script.contains(ENV_CN_TOKEN_KEY));
+        assert!(script.contains("& 'C:\\o''hare\\bin\\qsw.exe' @args"));
+        assert!(script.contains("$global:LASTEXITCODE = $__qsw_code"));
+
+        let qsw_fn_pos = script.find("function qsw").unwrap();
+        let startup_call_pos = script.find("\n__qsw_sync_env\n").unwrap();
+        assert!(
+            startup_call_pos < qsw_fn_pos,
+            "startup sync must run before `function qsw`: {script}"
+        );
+        assert!(
+            script[qsw_fn_pos..].contains("__qsw_sync_env"),
+            "`function qsw` must also sync after running qsw: {script}"
+        );
     }
 }

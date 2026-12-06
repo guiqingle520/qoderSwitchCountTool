@@ -131,7 +131,7 @@ qsw use --best --region cn
 
 ### Windows PowerShell
 
-将自动同步函数写入 `$PROFILE`（幂等更新），此后执行 `qsw use` / `qsw auto` / `qsw clear` 或在 TUI 中切换后，当前终端的 `$env:QODER_PERSONAL_ACCESS_TOKEN`（国际版 `qodercli`）与 `$env:QODERCN_PERSONAL_ACCESS_TOKEN`（国内版 `qoderclicn`）会立即同步：
+将自动同步函数写入 `$PROFILE`（自动覆盖 Windows PowerShell 5.1 与 PowerShell 7+ 配置文件，幂等更新）。安装后不仅**每次新开 PowerShell 终端启动时会自动从 User 注册表同步最新双区域 PAT（无需重启 Orca / IDE）**，此后执行 `qsw use` / `qsw auto` / `qsw clear` 或在 TUI 中切换后，当前终端的 `$env:QODER_PERSONAL_ACCESS_TOKEN`（国际版 `qodercli`）与 `$env:QODERCN_PERSONAL_ACCESS_TOKEN`（国内版 `qoderclicn`）也会立即同步：
 
 ```powershell
 qsw init powershell --install
