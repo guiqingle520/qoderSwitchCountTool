@@ -1,3 +1,8 @@
+//! Qoder OpenAPI 异步客户端与响应解析模块。
+//!
+//! 负责 PAT 换取短时 Job Token、并发查询额度与用户信息、`Auto` 区域自动探测、
+//! 兼容多版本服务端载荷的容错解析，以及 `qsw doctor --raw` 诊断输出脱敏。
+
 use std::time::Duration;
 
 use anyhow::Result;
@@ -8,16 +13,17 @@ use serde_json::{json, Value};
 use crate::models::{AccountProfile, AccountRecord, QuotaBucket, QuotaUsage, Region};
 use crate::store::mask_key;
 
+// 与官方 Qoder CLI 对齐的客户端 User-Agent
 const USER_AGENT: &str = "qodercli/1.1.106";
 
-/// Outcome of refreshing a single account against Qoder OpenAPI.
+/// 单个账号向 Qoder OpenAPI 刷新的执行结果（含识别出的服务区域）。
 #[derive(Debug, Clone)]
 pub struct AccountFetchResult {
     pub detected_region: Option<Region>,
     pub outcome: std::result::Result<(QuotaUsage, Option<AccountProfile>), String>,
 }
 
-/// Redacted raw endpoint diagnostics for `qsw doctor --raw`.
+/// 供 `qsw doctor --raw` 使用的脱敏原始接口诊断结构。
 #[derive(Debug, Clone)]
 pub struct RawEndpointDiagnostics {
     pub base_url: String,
@@ -32,6 +38,7 @@ pub struct RawEndpointDiagnostics {
     pub userinfo_error: Option<String>,
 }
 
+// 内部错误分类：区分传输层网络错误与业务/HTTP 状态错误，用于决定是否尝试直连 Bearer 回退
 #[derive(Debug)]
 enum EndpointError {
     Network(String),
@@ -46,13 +53,14 @@ impl EndpointError {
     }
 }
 
-/// Async client for Qoder OpenAPI authentication, profile, and quota endpoints.
+/// Qoder OpenAPI 异步 HTTP 客户端，负责令牌兑换、用户信息和积分额度查询。
 #[derive(Clone)]
 pub struct QoderClient {
     http: reqwest::Client,
 }
 
 impl QoderClient {
+    /// 创建异步 HTTP 客户端，强制最小超时 3 秒以避免网络波动误判。
     pub fn new(timeout_secs: u64) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs.max(3)))
@@ -61,8 +69,9 @@ impl QoderClient {
         Ok(Self { http })
     }
 
-    /// Fetch quota and profile for a single account, handling Auto region probing.
+    /// 获取单个账号的积分额度与身份信息，支持自定义端点与 `Auto` 区域探测。
     pub async fn fetch_account(&self, account: &AccountRecord) -> AccountFetchResult {
+        // 若账号显式配置了自定义 base_url，则直接请求该端点且不覆盖区域探测结果
         if let Some(custom) = &account.base_url {
             let url = custom.trim_end_matches('/').to_string();
             let res = self
@@ -99,6 +108,7 @@ impl QoderClient {
                 }
             }
             Region::Auto => {
+                // 若此前已成功探测过所属区域，先直连该首选区域，失败后再回退探测另一区域以减少无效请求
                 if let Some(preferred) = account
                     .detected_region
                     .filter(|r| matches!(r, Region::Global | Region::China))
@@ -142,6 +152,7 @@ impl QoderClient {
                     }
                 }
 
+                // 首次探测未知区域时，并发请求国际版与国内版端点以加快识别速度
                 let glb_url = Region::Global.base_url();
                 let cn_url = Region::China.base_url();
                 let (glb_res, cn_res) = tokio::join!(
@@ -171,12 +182,13 @@ impl QoderClient {
         }
     }
 
-    /// Concurrently refresh all provided accounts.
+    /// 并发拉取切片内所有账号的状态，并保持返回顺序与输入切片一一对应。
     pub async fn fetch_all_accounts(&self, accounts: &[AccountRecord]) -> Vec<AccountFetchResult> {
         let futs = accounts.iter().map(|acc| self.fetch_account(acc));
         join_all(futs).await
     }
 
+    // 向单个指定端点依次完成认证换票（或直连 Bearer 回退）并并发获取额度与用户信息
     async fn fetch_from_endpoint(
         &self,
         base_url: &str,
@@ -184,7 +196,7 @@ impl QoderClient {
     ) -> std::result::Result<(QuotaUsage, Option<AccountProfile>), EndpointError> {
         let trimmed_base = base_url.trim_end_matches('/');
 
-        // Direct job-token shortcut if user already supplied a `jt-` token.
+        // 若传入的已是 `jt-` 开头的短时 Job Token，则尝试跳过 exchange 直接请求业务接口
         if key.starts_with("jt-") {
             if let Ok(direct_quota) = self.get_quota_usage(trimmed_base, key).await {
                 let profile = self.get_userinfo(trimmed_base, key).await.ok();
@@ -192,12 +204,13 @@ impl QoderClient {
             }
         }
 
-        // Step 1: Exchange PAT for short-lived job token.
+        // 第一步：使用个人访问令牌（PAT）向 `/api/v1/jobToken/exchange` 换取短时 Bearer Token
         let bearer_token = match self.exchange_job_token(trimmed_base, key).await {
             Ok(tok) => tok,
+            // 传输层网络错误直接失败，避免重复等待超时
             Err(EndpointError::Network(msg)) => return Err(EndpointError::Network(msg)),
             Err(exchange_err) => {
-                // Fallback for SAT/direct-Bearer tokens that bypass jobToken/exchange.
+                // 针对 SAT 等无需经过 exchange 接口、可直接作为 Bearer 使用的令牌提供兜底回退
                 match self.get_quota_usage(trimmed_base, key).await {
                     Ok(quota) => {
                         let profile = self.get_userinfo(trimmed_base, key).await.ok();
@@ -208,7 +221,7 @@ impl QoderClient {
             }
         };
 
-        // Step 2: Fetch quota (required) and userinfo (best-effort) concurrently.
+        // 第二步：并发获取额度（必需成功）与用户资料（允许失败，不影响主额度展示）
         let (quota_res, userinfo_res) = tokio::join!(
             self.get_quota_usage(trimmed_base, &bearer_token),
             self.get_userinfo(trimmed_base, &bearer_token)
@@ -219,6 +232,7 @@ impl QoderClient {
         Ok((quota, profile))
     }
 
+    // 调用 `POST /api/v1/jobToken/exchange` 将 PAT 兑换为短时 Bearer Token
     async fn exchange_job_token(
         &self,
         base_url: &str,
@@ -256,6 +270,7 @@ impl QoderClient {
         })
     }
 
+    // 调用 `GET /api/v2/quota/usage` 查询账号积分与资源包用量
     async fn get_quota_usage(
         &self,
         base_url: &str,
@@ -291,6 +306,7 @@ impl QoderClient {
         parse_quota_usage(&val).map_err(EndpointError::Api)
     }
 
+    // 调用 `GET /api/v1/userinfo` 查询账号用户名、邮箱与套餐身份信息
     async fn get_userinfo(
         &self,
         base_url: &str,
@@ -326,7 +342,7 @@ impl QoderClient {
         Ok(parse_userinfo(&val))
     }
 
-    /// Lightweight reachability check for `qsw doctor` (expects 400 on dummy exchange).
+    /// 供 `qsw doctor` 使用的轻量级端点连通性探活（使用哑令牌请求 exchange，通常返回 HTTP 400 即代表接口可达）。
     pub async fn probe_endpoint(&self, base_url: &str) -> std::result::Result<u16, String> {
         let url = format!("{}/api/v1/jobToken/exchange", base_url.trim_end_matches('/'));
         let resp = self
@@ -340,7 +356,7 @@ impl QoderClient {
         Ok(resp.status().as_u16())
     }
 
-    /// Fetch redacted raw HTTP payloads for `qsw doctor --raw`.
+    /// 供 `qsw doctor --raw` 采集指定账号在三个接口上的 HTTP 状态与脱敏原始 JSON 响应。
     pub async fn fetch_raw_diagnostics(
         &self,
         base_url: &str,
@@ -445,6 +461,7 @@ impl QoderClient {
     }
 }
 
+// 从错误响应体提取可读的错误码与错误消息；非 JSON 时截取前 120 个字符作为摘要
 fn format_api_error(stage: &str, status: u16, body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(body) {
         let code = pick_str(&val, &["errorCode", "code"]);
@@ -465,7 +482,7 @@ fn format_api_error(stage: &str, status: u16, body: &str) -> String {
     }
 }
 
-/// Extract a bearer token from top-level or `data`-wrapped exchange responses.
+/// 从顶层或 `data` 包裹的 exchange 响应中提取 Bearer Token（兼容多种字段命名）。
 pub fn extract_bearer_token(val: &Value) -> Option<String> {
     let keys = [
         "token",
@@ -484,6 +501,7 @@ pub fn extract_bearer_token(val: &Value) -> Option<String> {
     None
 }
 
+// 兼容顶层平铺结构与 `{ "code": ..., "data": { ... } }` 包裹结构：若顶层包含核心业务键则直接返回顶层，否则解包 `data`
 fn unwrap_data_envelope<'a>(val: &'a Value, primary_keys: &[&str]) -> &'a Value {
     if let Some(obj) = val.as_object() {
         if primary_keys.iter().any(|k| obj.contains_key(*k)) {
@@ -496,7 +514,7 @@ fn unwrap_data_envelope<'a>(val: &'a Value, primary_keys: &[&str]) -> &'a Value 
     val
 }
 
-/// Parse `/api/v2/quota/usage` payload defensively across top-level and `data`-wrapped variants.
+/// 容错解析 `/api/v2/quota/usage` 响应，同时兼容顶层与 `data` 包裹格式及驼峰/蛇形命名。
 pub fn parse_quota_usage(val: &Value) -> std::result::Result<QuotaUsage, String> {
     let root = unwrap_data_envelope(
         val,
@@ -557,6 +575,7 @@ pub fn parse_quota_usage(val: &Value) -> std::result::Result<QuotaUsage, String>
     })
 }
 
+// 解析单个额度桶，自动补全缺省字段并统一归一化百分比至 `0.0..=100.0`
 fn parse_bucket(val: &Value, is_org: bool) -> Option<QuotaBucket> {
     let obj = val.as_object()?;
     let total_opt = pick_f64(val, &["total", "cap", "limit"]);
@@ -567,6 +586,7 @@ fn parse_bucket(val: &Value, is_org: bool) -> Option<QuotaBucket> {
         return None;
     }
 
+    // 任一字段缺失时通过其余字段互补推导（total = used + remaining）
     let total = total_opt.unwrap_or_else(|| {
         used_opt.unwrap_or(0.0) + rem_opt.unwrap_or(0.0)
     });
@@ -575,6 +595,7 @@ fn parse_bucket(val: &Value, is_org: bool) -> Option<QuotaBucket> {
     });
     let remaining = rem_opt.unwrap_or_else(|| (total - used).max(0.0));
 
+    // 优先按实际 used/total 计算百分比；当总量为 0 时读取服务端字段并兼容 `0.0..=1.0` 小数格式
     let percentage = if total > 0.0 {
         ((used / total) * 100.0).clamp(0.0, 100.0)
     } else if let Some(raw_pct) = pick_f64(val, &["percentage", "percent"]) {
@@ -587,6 +608,7 @@ fn parse_bucket(val: &Value, is_org: bool) -> Option<QuotaBucket> {
         0.0
     };
 
+    // 组织资源包在缺少 `available` 字段时仅当有总量或余量才视为可用；个人桶默认可用
     let available = obj
         .get("available")
         .and_then(Value::as_bool)
@@ -604,7 +626,7 @@ fn parse_bucket(val: &Value, is_org: bool) -> Option<QuotaBucket> {
     })
 }
 
-/// Parse `/api/v1/userinfo` response defensively.
+/// 容错解析 `/api/v1/userinfo` 用户资料响应。
 pub fn parse_userinfo(val: &Value) -> AccountProfile {
     let root = unwrap_data_envelope(
         val,
@@ -631,7 +653,7 @@ pub fn parse_userinfo(val: &Value) -> AccountProfile {
     }
 }
 
-/// Parse epoch millis, epoch seconds, or RFC3339 timestamps.
+/// 解析多种格式的时间戳（毫秒/秒级整数、数字字符串或 RFC3339 字符串）。
 pub fn parse_timestamp(val: &Value) -> Option<DateTime<Utc>> {
     if let Some(n) = val.as_i64() {
         return epoch_to_utc(n);
@@ -654,6 +676,7 @@ pub fn parse_timestamp(val: &Value) -> Option<DateTime<Utc>> {
     None
 }
 
+// 根据量级区分 Unix 毫秒时间戳（> 1e12）与秒时间戳（> 1e9），过滤明显无效的小整数
 fn epoch_to_utc(n: i64) -> Option<DateTime<Utc>> {
     if n > 1_000_000_000_000 {
         Utc.timestamp_millis_opt(n).single()
@@ -664,6 +687,7 @@ fn epoch_to_utc(n: i64) -> Option<DateTime<Utc>> {
     }
 }
 
+// 按候选键优先级从 JSON 对象提取首个非空字符串或整型字符串（如数字 UID）
 fn pick_str(val: &Value, keys: &[&str]) -> Option<String> {
     let obj = val.as_object()?;
     for key in keys {
@@ -681,6 +705,7 @@ fn pick_str(val: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+// 按候选键优先级从 JSON 对象提取首个浮点数（兼容数值字符串）
 fn pick_f64(val: &Value, keys: &[&str]) -> Option<f64> {
     let obj = val.as_object()?;
     for key in keys {
@@ -698,7 +723,7 @@ fn pick_f64(val: &Value, keys: &[&str]) -> Option<f64> {
     None
 }
 
-/// Redact sensitive token fields in JSON diagnostics before displaying.
+/// 递归脱敏 JSON 诊断载荷中的敏感字段（键名含 `token`/`secret` 或等于 `key`）。
 pub fn redact_value(val: &Value) -> Value {
     match val {
         Value::Object(map) => {

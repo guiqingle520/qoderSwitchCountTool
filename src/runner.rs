@@ -1,3 +1,8 @@
+//! `qodercli` 外部进程调度与状态探针模块。
+//!
+//! 负责按服务区域解析 `qodercli` 可执行文件路径、在隔离作用域内注入或清除
+//! `QODER_PERSONAL_ACCESS_TOKEN` 启动子进程，以及调用 `qodercli status -o json` 校验登录态。
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -7,7 +12,7 @@ use serde_json::Value;
 use crate::env_switch::ENV_TOKEN_KEY;
 use crate::models::{AppSettings, Region};
 
-/// Resolve the CLI binary name/path based on region and settings.
+/// 根据目标服务区域与工具设置解析应调用的 `qodercli` 命令名或路径（国内版优先使用 `cn_cli_bin`）。
 pub fn resolve_cli_bin(settings: &AppSettings, region: Region) -> String {
     if region == Region::China {
         if let Some(cn_bin) = settings
@@ -22,6 +27,7 @@ pub fn resolve_cli_bin(settings: &AppSettings, region: Region) -> String {
     settings.cli_bin.clone()
 }
 
+// 构造外部命令；Windows 下 npm 等安装的 `.cmd`/`.bat` 包装脚本必须通过 `cmd /C` 调用才能正常执行
 fn build_command(cli_bin: &str, args: &[String]) -> Command {
     let lower = cli_bin.to_lowercase();
     if cfg!(windows) && (lower.ends_with(".cmd") || lower.ends_with(".bat")) {
@@ -35,7 +41,7 @@ fn build_command(cli_bin: &str, args: &[String]) -> Command {
     }
 }
 
-/// Spawn `qodercli` interactively with inherited stdio and scoped token override.
+/// 继承当前终端标准输入输出并交互式启动 `qodercli`，仅对本次子进程作用域覆盖或清除 PAT 令牌。
 pub fn run_qodercli(cli_bin: &str, token: Option<&str>, extra_args: &[String]) -> Result<i32> {
     let mut cmd = build_command(cli_bin, extra_args);
     cmd.stdin(Stdio::inherit())
@@ -44,9 +50,11 @@ pub fn run_qodercli(cli_bin: &str, token: Option<&str>, extra_args: &[String]) -
 
     match token {
         Some(tok) => {
+            // 仅对子进程注入指定账号 PAT，不影响外部全局环境
             cmd.env(ENV_TOKEN_KEY, tok);
         }
         None => {
+            // 显式移除 PAT，使本次运行回退到 `~/.qoder` 本地浏览器登录态
             cmd.env_remove(ENV_TOKEN_KEY);
         }
     }
@@ -60,8 +68,12 @@ pub fn run_qodercli(cli_bin: &str, token: Option<&str>, extra_args: &[String]) -
     Ok(status.code().unwrap_or(1))
 }
 
-/// Query `qodercli status -o json`, optionally overriding `QODER_PERSONAL_ACCESS_TOKEN`.
-/// `token_override`: `None` keeps inherited env, `Some(Some(tok))` sets token, `Some(None)` unsets token.
+/// 调用 `qodercli status -o json` 查询 CLI 当前认证状态。
+///
+/// `token_override` 为三态控制：
+/// - `None`：继承当前进程环境；
+/// - `Some(Some(tok))`：仅本次探测注入指定 PAT；
+/// - `Some(None)`：仅本次探测移除 PAT 以测试本地浏览器认证。
 pub fn query_qodercli_status(
     cli_bin: &str,
     token_override: Option<Option<&str>>,
@@ -102,8 +114,9 @@ pub fn query_qodercli_status(
         .with_context(|| format!("Failed to parse JSON output from `{cli_bin} status -o json`"))
 }
 
-/// Locate the executable path of `cli_bin` on PATH if resolvable.
+/// 查找 `cli_bin` 在本地文件系统或 `PATH` 中的实际可执行路径（用于 `qsw doctor` 诊断）。
 pub fn locate_cli_binary(cli_bin: &str) -> Option<PathBuf> {
+    // 若用户配置了直接文件路径且存在，则优先直接返回
     let direct = PathBuf::from(cli_bin);
     if direct.is_file() {
         return Some(direct);

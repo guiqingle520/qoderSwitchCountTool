@@ -1,25 +1,37 @@
+//! 跨平台环境变量与 Shell 集成模块。
+//!
+//! 负责读取/写入进程级与 Windows User 级 `QODER_PERSONAL_ACCESS_TOKEN`（`HKCU\Environment`），
+//! 生成各 Shell 生效片段，以及幂等地将同步包装函数安装到 PowerShell Profile。
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 
+/// Qoder CLI 读取个人访问令牌所使用的环境变量名。
 pub const ENV_TOKEN_KEY: &str = "QODER_PERSONAL_ACCESS_TOKEN";
 
+// PowerShell/Bash Profile 中用于定位并幂等更新 `qsw` 包装块的起止标记
 const MARKER_START: &str = "# >>> qsw initialize >>>";
 const MARKER_END: &str = "# <<< qsw initialize <<<";
 
+/// 支持生成环境变量片段和初始化脚本的目标 Shell 类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ShellKind {
+    // Windows PowerShell / PowerShell Core
     #[value(name = "powershell", alias = "pwsh", alias = "ps")]
     PowerShell,
+    // Windows 命令提示符
     #[value(name = "cmd")]
     Cmd,
+    // POSIX 类 Shell（bash / zsh / sh）
     #[value(name = "bash", alias = "zsh", alias = "sh")]
     Bash,
 }
 
 impl Default for ShellKind {
+    // Windows 默认生成 PowerShell 语法，其他平台默认 Bash 语法
     fn default() -> Self {
         if cfg!(windows) {
             ShellKind::PowerShell
@@ -29,7 +41,7 @@ impl Default for ShellKind {
     }
 }
 
-/// Read the token from the current process environment if present and non-empty.
+/// 读取当前进程环境变量中的 PAT 令牌（为空或仅空白字符时视作未设置）。
 pub fn read_process_token() -> Option<String> {
     std::env::var(ENV_TOKEN_KEY)
         .ok()
@@ -37,7 +49,7 @@ pub fn read_process_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Read the persistent User-level token from Windows Registry (`HKCU\Environment`).
+/// 从 Windows 注册表 `HKCU\Environment` 读取持久化保存的 User 级令牌。
 #[cfg(windows)]
 pub fn read_user_persistent_token() -> Result<Option<String>> {
     use std::io::ErrorKind;
@@ -61,12 +73,13 @@ pub fn read_user_persistent_token() -> Result<Option<String>> {
     }
 }
 
+/// 非 Windows 平台无 User 级注册表持久化，统一返回 `Ok(None)`。
 #[cfg(not(windows))]
 pub fn read_user_persistent_token() -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Persist the token to Windows User environment (`HKCU\Environment`) and broadcast change.
+/// 将令牌持久化写入 Windows User 级环境变量（`HKCU\Environment`）并广播系统环境变更通知。
 #[cfg(windows)]
 pub fn set_user_persistent_token(token: &str) -> Result<()> {
     use winreg::enums::HKEY_CURRENT_USER;
@@ -85,12 +98,13 @@ pub fn set_user_persistent_token(token: &str) -> Result<()> {
     Ok(())
 }
 
+/// 非 Windows 平台不支持写入 Windows 注册表，提示改用 `qsw env` 在当前 Shell 生效。
 #[cfg(not(windows))]
 pub fn set_user_persistent_token(_token: &str) -> Result<()> {
     anyhow::bail!("Windows Registry persistence is only available on Windows; use `qsw env` instead")
 }
 
-/// Remove `QODER_PERSONAL_ACCESS_TOKEN` from Windows User environment (`HKCU\Environment`).
+/// 从 Windows User 级环境变量（`HKCU\Environment`）删除 `QODER_PERSONAL_ACCESS_TOKEN` 并广播通知。
 #[cfg(windows)]
 pub fn clear_user_persistent_token() -> Result<()> {
     use std::io::ErrorKind;
@@ -117,11 +131,14 @@ pub fn clear_user_persistent_token() -> Result<()> {
     Ok(())
 }
 
+/// 非 Windows 平台无 User 级注册表项需要清理，直接返回成功。
 #[cfg(not(windows))]
 pub fn clear_user_persistent_token() -> Result<()> {
     Ok(())
 }
 
+// 向顶层窗口广播 `WM_SETTINGCHANGE("Environment")`，使 Explorer 与新开进程即时感知环境变量更新。
+// 使用 `SMTO_ABORTIFHUNG` 与 2000ms 超时防止遇到未响应的桌面窗口时卡死。
 #[cfg(windows)]
 fn broadcast_env_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -142,20 +159,22 @@ fn broadcast_env_change() {
     }
 }
 
-/// Generate a shell command snippet to set or unset `QODER_PERSONAL_ACCESS_TOKEN` in the current shell.
+/// 生成用于在当前 Shell 会话中设置或清除 `QODER_PERSONAL_ACCESS_TOKEN` 的命令片段。
 pub fn format_env_snippet(token: Option<&str>, shell: ShellKind) -> String {
     match (shell, token) {
         (ShellKind::PowerShell, Some(tok)) => {
+            // PowerShell 单引号字符串内通过双写单引号进行转义
             let escaped = tok.replace('\'', "''");
             format!("$env:{ENV_TOKEN_KEY} = '{escaped}'")
         }
         (ShellKind::PowerShell, None) => {
             format!("Remove-Item Env:{ENV_TOKEN_KEY} -ErrorAction SilentlyContinue")
         }
-        // Windows CMD treats quotes literally inside `set VAR="..."`, so never quote CMD values.
+        // Windows CMD 会把 `set VAR="..."` 中的双引号作为变量值本身的一部分，因此严禁加引号
         (ShellKind::Cmd, Some(tok)) => format!("set {ENV_TOKEN_KEY}={tok}"),
         (ShellKind::Cmd, None) => format!("set {ENV_TOKEN_KEY}="),
         (ShellKind::Bash, Some(tok)) => {
+            // Bash 单引号字符串内通过 `'"'"'` 安全拼出单引号字符
             let escaped = tok.replace('\'', "'\"'\"'");
             format!("export {ENV_TOKEN_KEY}='{escaped}'")
         }
@@ -163,7 +182,7 @@ pub fn format_env_snippet(token: Option<&str>, shell: ShellKind) -> String {
     }
 }
 
-/// Generate a shell wrapper script for `qsw init <shell>`.
+/// 为 `qsw init <shell>` 生成对应 Shell 的集成脚本或引导提示。
 pub fn init_script(shell: ShellKind, exe_path: &Path) -> String {
     let exe_str = exe_path.to_string_lossy();
     match shell {
@@ -188,8 +207,9 @@ qsw() {{
     }
 }
 
-/// Generate PowerShell wrapper function that syncs User env into current `$env:QODER_PERSONAL_ACCESS_TOKEN`.
+/// 生成 PowerShell 包装函数：执行 `qsw` 后回读 User 级环境变量并同步到当前会话，同时保留原始退出码。
 pub fn powershell_init_script(exe_path: &Path) -> String {
+    // 由于子进程无法直接修改父终端进程的环境变量，通过包装函数在每次命令结束后同步 `$env:`
     let escaped = exe_path.to_string_lossy().replace('\'', "''");
     format!(
         r#"{MARKER_START}
@@ -208,7 +228,7 @@ function qsw {{
     )
 }
 
-/// Insert or replace the marked `qsw` block idempotently inside a profile file's content.
+/// 基于起止标记注释，在配置文件内容中幂等地插入或替换 `qsw` 初始化代码块。
 pub fn upsert_marked_block(existing: &str, block: &str) -> String {
     if let Some(start_idx) = existing.find(MARKER_START) {
         if let Some(end_rel) = existing[start_idx..].find(MARKER_END) {
@@ -238,7 +258,7 @@ pub fn upsert_marked_block(existing: &str, block: &str) -> String {
     }
 }
 
-/// Install the PowerShell `qsw` wrapper block into the user's PowerShell profile(s).
+/// 将 PowerShell `qsw` 同步包装块安装到用户的 PowerShell Profile 文件中（自动探测 PS 5.1 与 PS 7+）。
 pub fn install_powershell_profile(
     exe_path: &Path,
     profile_override: Option<&Path>,
@@ -248,6 +268,7 @@ pub fn install_powershell_profile(
     let targets = if let Some(custom) = profile_override {
         vec![custom.to_path_buf()]
     } else {
+        // 未显式指定路径时，自动检查 WindowsPowerShell (5.1) 与 PowerShell (7+) 的 Profile 位置
         let docs = dirs::document_dir()
             .context("Unable to determine user Documents directory for PowerShell profile")?;
         let ps5 = docs
@@ -264,6 +285,7 @@ pub fn install_powershell_profile(
         if ps7.exists() || ps7.parent().is_some_and(Path::exists) {
             list.push(ps7);
         }
+        // 两者均不存在时默认创建 WindowsPowerShell 5.1 Profile
         if list.is_empty() {
             list.push(ps5);
         }

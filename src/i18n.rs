@@ -1,9 +1,13 @@
+//! 中英文双语本地化资源与界面语言切换模块。
+//!
+//! 统一维护 CLI 表格输出与 TUI 交互面板的简体中文 / 英文文案。
+
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{Region, SortBy};
 
-/// Supported UI languages for CLI output and TUI dashboard.
+/// CLI 输出与 TUI 面板支持的界面语言。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
@@ -19,7 +23,7 @@ pub enum Language {
 }
 
 impl Language {
-    /// Toggle between Chinese and English.
+    /// 在简体中文与英文之间切换。
     pub fn toggle(self) -> Self {
         match self {
             Language::Zh => Language::En,
@@ -27,7 +31,7 @@ impl Language {
         }
     }
 
-    /// Canonical short code (`zh` / `en`).
+    /// 返回规范语言短码（`zh` / `en`）。
     pub fn code(self) -> &'static str {
         match self {
             Language::Zh => "zh",
@@ -35,7 +39,7 @@ impl Language {
         }
     }
 
-    /// Short display badge (`中文` / `EN`).
+    /// 返回用于 TUI 顶栏展示的短徽章文本（`中文` / `EN`）。
     pub fn badge(self) -> &'static str {
         match self {
             Language::Zh => "中文",
@@ -43,7 +47,7 @@ impl Language {
         }
     }
 
-    /// Resolve optional override from `QSW_LANG` environment variable.
+    /// 从 `QSW_LANG` 环境变量解析可选的临时语言覆盖。
     pub fn from_env() -> Option<Self> {
         let raw = std::env::var("QSW_LANG").ok()?;
         match raw.trim().to_lowercase().as_str() {
@@ -53,7 +57,7 @@ impl Language {
         }
     }
 
-    /// Localized sort label.
+    /// 返回当前语言下的排序方式显示标签。
     pub fn sort_label(self, sort: SortBy) -> &'static str {
         match (self, sort) {
             (Language::Zh, SortBy::Remaining) => "剩余积分 ↓",
@@ -67,7 +71,7 @@ impl Language {
         }
     }
 
-    /// Localized region label.
+    /// 返回当前语言下的服务区域显示标签。
     pub fn region_label(self, region: Region) -> &'static str {
         match (self, region) {
             (Language::Zh, Region::Auto) => "自动 (Auto)",
@@ -79,7 +83,7 @@ impl Language {
         }
     }
 
-    /// Table column headers shared across TUI and CLI `qsw ls`.
+    /// 返回 CLI `qsw ls` 与 TUI 账号表共用的七列表头。
     pub fn table_headers(self) -> [&'static str; 7] {
         match self {
             Language::Zh => [
@@ -102,6 +106,8 @@ impl Language {
             ],
         }
     }
+
+    // === 到期时间、额度桶与通用表格状态文案 ===
 
     pub fn expiry_expired(self) -> &'static str {
         match self {
@@ -165,6 +171,8 @@ impl Language {
             Language::En => "credits",
         }
     }
+
+    // === TUI 顶栏、面板标题与激活状态标签 ===
 
     pub fn tui_header_title(self) -> &'static str {
         match self {
@@ -256,6 +264,8 @@ impl Language {
             Language::En => "Local Browser (~/.qoder)",
         }
     }
+
+    // === TUI 选中账号详情面板字段文案 ===
 
     pub fn tui_no_selected(self) -> &'static str {
         match self {
@@ -362,6 +372,8 @@ impl Language {
         }
     }
 
+    // === TUI 底栏就绪提示与快捷键帮助 ===
+
     pub fn ready_text(self) -> &'static str {
         match self {
             Language::Zh => " 就绪",
@@ -375,6 +387,8 @@ impl Language {
             Language::En => " ↑↓/jk Move · Enter Switch · x Run qodercli · b Best · r Refresh · a Add · d Del · s Sort · c Clear · l 中/EN · q Quit",
         }
     }
+
+    // === 新增账号弹窗与确认删除弹窗文案 ===
 
     pub fn modal_add_title(self) -> &'static str {
         match self {
@@ -438,6 +452,8 @@ impl Language {
             Language::En => " [y / Enter] Confirm   [n / Esc] Cancel",
         }
     }
+
+    // === TUI 操作反馈 Toast 提示文案 ===
 
     pub fn toast_no_accounts_add(self) -> &'static str {
         match self {
