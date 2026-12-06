@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (defaults to v<Cargo.toml version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      QSW_TARGET: x86_64-pc-windows-msvc
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target $env:QSW_TARGET
+
+      - name: Build and test release
+        shell: pwsh
+        run: |
+          cargo +stable build --release --locked --target $env:QSW_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --release --locked --target $env:QSW_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify and package archive
+        shell: pwsh
+        env:
+          EXPECTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          $executable = "target/$env:QSW_TARGET/release/qsw.exe"
+          $verOut = (& $executable --version)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output "Built version: $verOut"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_TAG)) {
+            $expectedVer = $env:EXPECTED_TAG.TrimStart('v', 'V')
+            if ($verOut -notmatch [regex]::Escape($expectedVer)) {
+              throw "Version mismatch: binary reported '$verOut', expected '$expectedVer'"
+            }
+          }
+
+          $stageDir = Join-Path $env:RUNNER_TEMP 'stage-windows-x64'
+          $pkgDir = Join-Path $env:RUNNER_TEMP 'pkg-windows-x64'
+          New-Item -ItemType Directory -Path $stageDir, $pkgDir -Force | Out-Null
+          Copy-Item -LiteralPath $executable, 'README.md' -Destination $stageDir
+
+          $zipPath = Join-Path $pkgDir 'qsw-windows-x64.zip'
+          Compress-Archive -LiteralPath (Join-Path $stageDir 'qsw.exe'), (Join-Path $stageDir 'README.md') -DestinationPath $zipPath -Force
+
+      - name: Upload Windows release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x64
+          path: ${{ runner.temp }}/pkg-windows-x64/qsw-windows-x64.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            package: qsw-macos-x64
+          - arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            package: qsw-macos-arm64
+    env:
+      QSW_ARCH: ${{ matrix.arch }}
+      QSW_TARGET: ${{ matrix.target }}
+      QSW_PACKAGE: ${{ matrix.package }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target "$QSW_TARGET"
+
+      - name: Build and test release
+        run: |
+          cargo +stable build --release --locked --target "$QSW_TARGET"
+          cargo +stable test --release --locked --target "$QSW_TARGET"
+
+      - name: Verify and package archive
+        shell: bash
+        env:
+          EXPECTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          stage_dir="$RUNNER_TEMP/stage-$QSW_PACKAGE"
+          pkg_dir="$RUNNER_TEMP/pkg-$QSW_PACKAGE"
+          mkdir -p "$stage_dir" "$pkg_dir"
+          install -m 755 "target/$QSW_TARGET/release/qsw" "$stage_dir/qsw"
+          install -m 644 README.md "$stage_dir/README.md"
+
+          lipo "$stage_dir/qsw" -verify_arch "$QSW_ARCH"
+          ver_out="$("$stage_dir/qsw" --version)"
+          echo "Built version: $ver_out"
+          if [ -n "$EXPECTED_TAG" ]; then
+            expected_ver="${EXPECTED_TAG#[vV]}"
+            case "$ver_out" in
+              *"$expected_ver"*) ;;
+              *)
+                echo "Version mismatch: binary reported '$ver_out', expected '$expected_ver'" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          QSW_CONFIG_DIR="$RUNNER_TEMP/qsw-smoke" "$stage_dir/qsw" ls --no-refresh
+
+          COPYFILE_DISABLE=1 tar -czf "$pkg_dir/$QSW_PACKAGE.tar.gz" -C "$stage_dir" qsw README.md
+
+      - name: Upload macOS release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.package }}
+          path: ${{ runner.temp }}/pkg-${{ matrix.package }}/${{ matrix.package }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download built release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archives and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la dist
+          unzip -l dist/qsw-windows-x64.zip
+          tar -tzf dist/qsw-macos-x64.tar.gz
+          tar -tzf dist/qsw-macos-arm64.tar.gz
+          (
+            cd dist
+            sha256sum qsw-macos-arm64.tar.gz qsw-macos-x64.tar.gz qsw-windows-x64.zip > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            RELEASE_TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            RELEASE_TAG="$INPUT_TAG"
+          else
+            CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            if [ -z "$CARGO_VER" ]; then
+              echo "Failed to read version from Cargo.toml" >&2
+              exit 1
+            fi
+            RELEASE_TAG="v${CARGO_VER}"
+          fi
+
+          EXTRA_FLAGS=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              dist/qsw-windows-x64.zip \
+              dist/qsw-macos-x64.tar.gz \
+              dist/qsw-macos-arm64.tar.gz \
+              dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              dist/qsw-windows-x64.zip \
+              dist/qsw-macos-x64.tar.gz \
+              dist/qsw-macos-arm64.tar.gz \
+              dist/SHA256SUMS.txt \
+              --target "$TARGET_SHA" \
+              --title "$RELEASE_TAG" \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi
