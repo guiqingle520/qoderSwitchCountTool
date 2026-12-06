@@ -628,9 +628,12 @@ mod tests {
         assert_eq!(state.input, nested.display().to_string());
         assert!(!state.showing_drives);
         assert_eq!(state.browse_idx, 0);
-        // 浏览目录已切换到粘贴的目录
-        let browsed = clean_path_display(&state.browse_dir);
-        assert_eq!(browsed, clean_path_display(&nested));
+        // 浏览目录已切换到规范化后的粘贴目录（兼容 macOS `/var -> /private/var` 与 Windows 8.3 短路径）
+        let expected_browse = validate_working_dir(&nested.display().to_string()).unwrap();
+        assert_eq!(
+            clean_path_display(&state.browse_dir),
+            clean_path_display(&expected_browse)
+        );
     }
 
     #[test]
