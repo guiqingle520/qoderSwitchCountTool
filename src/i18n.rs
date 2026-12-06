@@ -383,8 +383,8 @@ impl Language {
 
     pub fn tui_hotkeys(self) -> &'static str {
         match self {
-            Language::Zh => " ↑↓/jk 移动 · Enter 切换 · x 启动 qodercli · b 最多积分 · r 刷新 · a 新增 · d 删除 · s 排序 · c 清除 · l 中/EN · q 退出",
-            Language::En => " ↑↓/jk Move · Enter Switch · x Run qodercli · b Best · r Refresh · a Add · d Del · s Sort · c Clear · l 中/EN · q Quit",
+            Language::Zh => " ↑↓/jk 移动 · Enter 切换 · x 启动 qodercli · b 最多积分 · r 刷新 · a 新增 · d 删除 · s 排序 · c 清除 · u 更新 · l 中/EN · q 退出",
+            Language::En => " ↑↓/jk Move · Enter Switch · x Run qodercli · b Best · r Refresh · a Add · d Del · s Sort · c Clear · u Update · l 中/EN · q Quit",
         }
     }
 
@@ -542,6 +542,60 @@ impl Language {
         match self {
             Language::Zh => "界面语言已切换为中文并保存",
             Language::En => "Language switched to English and saved",
+        }
+    }
+
+    // === 在线版本检测与更新提示文案 ===
+
+    pub fn tui_update_badge(self, tag: &str) -> String {
+        match self {
+            Language::Zh => format!("↑ 新版 {tag}"),
+            Language::En => format!("↑ {tag}"),
+        }
+    }
+
+    pub fn toast_update_available(self, tag: &str) -> String {
+        match self {
+            Language::Zh => format!(
+                "发现新版本 {tag}（当前 v{}），按 'u' 立即更新",
+                env!("CARGO_PKG_VERSION")
+            ),
+            Language::En => format!(
+                "Update {tag} available (current v{}) — press 'u' to update",
+                env!("CARGO_PKG_VERSION")
+            ),
+        }
+    }
+
+    pub fn toast_checking_update(self) -> &'static str {
+        match self {
+            Language::Zh => "正在检查 GitHub 最新版本...",
+            Language::En => "Checking GitHub for updates...",
+        }
+    }
+
+    pub fn toast_up_to_date(self, version: &str) -> String {
+        match self {
+            Language::Zh => format!("当前已是最新版本 (v{version})"),
+            Language::En => format!("Already up to date (v{version})"),
+        }
+    }
+
+    pub fn toast_update_check_failed(self, err: &str) -> String {
+        match self {
+            Language::Zh => format!("检查更新失败: {err}"),
+            Language::En => format!("Update check failed: {err}"),
+        }
+    }
+
+    pub fn ls_update_notice(self, tag: &str, current: &str) -> String {
+        match self {
+            Language::Zh => {
+                format!("提示: 发现新版本 {tag}（当前 v{current}），运行 `qsw update` 即可在线更新。\n")
+            }
+            Language::En => {
+                format!("Update available: {tag} (current v{current}). Run `qsw update` to self-update.\n")
+            }
         }
     }
 }

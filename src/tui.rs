@@ -33,17 +33,22 @@ use crate::models::{
     Region, SortBy,
 };
 use crate::store::{add_account, mask_key, next_default_name, remove_account, save_config};
+use crate::updater::{
+    cached_available_update, check_for_update_background, check_update, UpdateCheckCache,
+    CURRENT_VERSION,
+};
 
 // 顶栏状态同步中的 Braille 点阵旋转动画帧
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// 用户退出 TUI 后需要由主程序衔接执行的动作。
 ///
-/// 通过退出 TUI 并释放终端控制权后再启动 `qodercli`，可避免两个全屏终端应用抢占键盘/屏幕。
+/// 通过退出 TUI 并释放终端控制权后再启动 `qodercli` 或执行自更新，可避免终端控制权冲突。
 #[derive(Debug, Clone)]
 pub enum TuiExitAction {
     Quit,
     RunAccount(Box<AccountRecord>),
+    Update,
 }
 
 // 后台异步任务向 TUI 主事件循环发送的更新消息
@@ -52,7 +57,11 @@ enum TuiMessage {
     AccountUpdated {
         name: String,
         key: String,
-        result: AccountFetchResult,
+        result: Box<AccountFetchResult>,
+    },
+    UpdateChecked {
+        result: std::result::Result<Option<UpdateCheckCache>, String>,
+        manual: bool,
     },
 }
 
@@ -155,6 +164,8 @@ struct TuiApp {
     last_refresh: Option<String>,
     toast: Option<(String, bool, Instant)>,
     modal: Modal,
+    available_update: Option<UpdateCheckCache>,
+    checking_update: bool,
     client: QoderClient,
     tx: mpsc::UnboundedSender<TuiMessage>,
 }
@@ -185,6 +196,8 @@ impl TuiApp {
             table_state.select(Some(0));
         }
 
+        let available_update = cached_available_update();
+
         Self {
             config,
             lang,
@@ -198,6 +211,8 @@ impl TuiApp {
             last_refresh: None,
             toast: None,
             modal: Modal::None,
+            available_update,
+            checking_update: false,
             client,
             tx,
         }
@@ -277,7 +292,7 @@ impl TuiApp {
         self.in_flight += 1;
 
         tokio::spawn(async move {
-            let result = client.fetch_account(&acc).await;
+            let result = Box::new(client.fetch_account(&acc).await);
             let _ = tx.send(TuiMessage::AccountUpdated { name, key, result });
         });
     }
@@ -423,6 +438,63 @@ impl TuiApp {
         self.config.settings.language = self.lang;
         let _ = save_config(&self.config);
         self.set_toast(self.lang.toast_lang_toggled(), false);
+    }
+
+    // 派发非阻塞后台版本检查任务（自动启动检测静默降级，手动按 `u` 检查则实时反馈结果）
+    fn spawn_update_check(&mut self, manual: bool) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        if manual {
+            self.set_toast(self.lang.toast_checking_update(), false);
+        }
+
+        let tx = self.tx.clone();
+        let timeout_secs = self.config.settings.timeout_secs;
+        tokio::spawn(async move {
+            let result = if manual {
+                match check_update(None, timeout_secs).await {
+                    Ok(res) => Ok(res.has_update.then(|| UpdateCheckCache {
+                        checked_at: Utc::now(),
+                        latest_tag: res.release.tag_name,
+                        latest_version: res.release.version,
+                        html_url: res.release.html_url,
+                    })),
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                Ok(check_for_update_background(timeout_secs, false).await)
+            };
+            let _ = tx.send(TuiMessage::UpdateChecked { result, manual });
+        });
+    }
+
+    // 消费后台版本检查结果，更新顶栏提示徽章并在需要时弹出 Toast
+    fn apply_update_check(
+        &mut self,
+        result: std::result::Result<Option<UpdateCheckCache>, String>,
+        manual: bool,
+    ) {
+        self.checking_update = false;
+        match result {
+            Ok(Some(cache)) => {
+                let tag = cache.latest_tag.clone();
+                self.available_update = Some(cache);
+                self.set_toast(self.lang.toast_update_available(&tag), false);
+            }
+            Ok(None) => {
+                self.available_update = None;
+                if manual {
+                    self.set_toast(self.lang.toast_up_to_date(CURRENT_VERSION), false);
+                }
+            }
+            Err(err) => {
+                if manual {
+                    self.set_toast(self.lang.toast_update_check_failed(&err), true);
+                }
+            }
+        }
     }
 
     // 处理“新增账号”弹窗内的按键输入与保存逻辑
@@ -584,13 +656,18 @@ pub async fn run_tui(
     } else {
         app.set_toast(app.lang.toast_no_accounts_add(), false);
     }
+    // 非阻塞触发后台版本检测（遵守 12 小时缓存节流与 `QSW_NO_UPDATE_CHECK`）
+    app.spawn_update_check(false);
 
     let exit_action = loop {
-        // 先排空所有已到达的异步账号刷新结果
+        // 先排空所有已到达的异步账号刷新与版本检测结果
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 TuiMessage::AccountUpdated { name, key, result } => {
-                    app.apply_update(&name, &key, result);
+                    app.apply_update(&name, &key, *result);
+                }
+                TuiMessage::UpdateChecked { result, manual } => {
+                    app.apply_update_check(result, manual);
                 }
             }
         }
@@ -654,6 +731,12 @@ pub async fn run_tui(
                     KeyCode::Char('r') => app.refresh_all(),
                     KeyCode::Char('s') => app.cycle_sort(),
                     KeyCode::Char('c') => app.clear_global(),
+                    KeyCode::Char('u') | KeyCode::Char('U') => {
+                        if app.available_update.is_some() {
+                            break TuiExitAction::Update;
+                        }
+                        app.spawn_update_check(true);
+                    }
                     KeyCode::Char('l') | KeyCode::Char('L') => app.toggle_language(),
                     KeyCode::Char('a') => {
                         app.modal = Modal::Add(AddModalState::default());
@@ -745,7 +828,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &TuiApp) {
         lang.tui_cached().to_string()
     };
 
-    let line = Line::from(vec![
+    let mut header_spans = vec![
         Span::styled(
             " qsw ",
             Style::default()
@@ -760,6 +843,17 @@ fn render_header(f: &mut Frame, area: Rect, app: &TuiApp) {
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
+    ];
+    if let Some(upd) = &app.available_update {
+        header_spans.push(Span::raw(" "));
+        header_spans.push(Span::styled(
+            format!("[{}]", lang.tui_update_badge(&upd.latest_tag)),
+            Style::default()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    header_spans.extend([
         Span::raw(format!("  {} ", lang.tui_active_label())),
         Span::styled(
             active_label,
@@ -785,6 +879,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &TuiApp) {
             status_right
         )),
     ]);
+    let line = Line::from(header_spans);
 
     let block = Block::default()
         .borders(Borders::ALL)

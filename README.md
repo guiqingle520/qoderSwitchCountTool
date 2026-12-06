@@ -1,138 +1,168 @@
-# qsw (qoder-switch)
+# qsw
 
-Qoder CLI 多账号 Personal Access Token (PAT) 积分查看与切换工具，使用 Rust 编译为单个独立可执行文件，支持 **国际版 (`openapi.qoder.sh`)** 与 **国内版 (`openapi.qoder.com.cn`)** 以及自动识别 (`auto`)。
+Qoder CLI 多账号 Personal Access Token (PAT) 积分查看与切换工具，编译为单个独立可执行文件，支持 **国际版（`openapi.qoder.sh`）**、**国内版（`openapi.qoder.com.cn`）** 及 **自动识别（`auto`）**。
 
-## 安装与构建
+## 功能特性
 
-```powershell
+- **多区域并发查询**：实时并发查询所有账号的套餐额度、加油包、组织资源包与到期时间，`auto` 区域自动探测并缓存所属区。
+- **CLI 与交互式 TUI**：提供 `qsw ls` 彩色表格 / JSON 输出以及全屏 TUI 面板，支持中英文界面一键实时切换。
+- **灵活切换与隔离启动**：支持修改 Windows User 级环境变量、生成 PowerShell / Bash / CMD 会话片段，以及通过 `qsw run` 临时注入或清除 PAT 启动 `qodercli`。
+- **安全导入与诊断**：支持无回显密钥录入与多格式批量导入；内置 `qsw status` 与 `qsw doctor --raw` 脱敏排查端点连通性。
+- **在线检测与自更新**：支持从 GitHub Releases 自动检测新版本并经 SHA256 校验后原地替换更新。
+
+## 安装
+
+### 从 GitHub Releases 下载
+
+前往 [Releases 页面](https://github.com/guiqingle520/qoderSwitchCountTool/releases) 下载对应平台压缩包（每个压缩包仅包含可执行文件与 `README.md`）：
+
+| 平台 / 架构 | 下载文件 |
+| --- | --- |
+| Windows x64 | `qsw-windows-x64.zip` |
+| macOS Intel (`x86_64`) | `qsw-macos-x64.tar.gz` |
+| macOS Apple Silicon (`arm64`) | `qsw-macos-arm64.tar.gz` |
+| 校验文件 | `SHA256SUMS.txt` |
+
+解压后将二进制文件放入 `PATH` 目录即可全局调用，或在解压目录直接运行 `./qsw.exe`（Windows）/ `./qsw`（macOS）。
+
+### 从源码构建
+
+需要 Rust 工具链（`edition = 2021`）：
+
+```sh
+# 安装到 Cargo bin 目录
 cargo install --path .
+
+# 或仅编译发布版二进制（输出位于 target/release/）
+cargo build --release --locked
 ```
-
-或者仅构建发布版二进制：
-
-```powershell
-cargo build --release
-```
-
-Windows 的输出是 `target/release/qsw.exe`，macOS 的输出是 `target/release/qsw`。
-
-### 下载 GitHub 自动构建的版本
-
-推送到 `main` 时会自动打包。也可以打开对应工作流，点击 **Run workflow** 手动构建。构建成功后，在本次运行的 **Artifacts** 区域下载对应文件。
-
-| 系统 | 下载文件 | 工作流 |
-| --- | --- | --- |
-| Windows x64 | `qsw-windows-x64.zip` | [Package Windows x64](https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-windows.yml) |
-| Mac Intel | `qsw-macos-x64.tar.gz` | [Package macOS](https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-macos.yml) |
-| Mac M 系列（Apple Silicon） | `qsw-macos-arm64.tar.gz` | [Package macOS](https://github.com/guiqingle520/qoderSwitchCountTool/actions/workflows/package-macos.yml) |
-
-每个压缩包只包含程序和 `README.md`。解压后，在 Windows PowerShell 中运行 `./qsw.exe`，在 macOS 终端中进入解压目录并运行 `./qsw`。
 
 ## 快速开始
 
-### 1. 添加多个 Key
-
 ```powershell
-# 交互式遮罩输入（推荐，不留命令行历史）
+# 1. 添加账号（交互式遮罩输入，避免泄露到命令行历史）
 qsw add work
-
-# 指定区域与备注
 qsw add cn1 --key pt-xxxx --region cn --note "国内账号"
-
-# 通过管道从 stdin 传入（使用 --key -）
 "pt-xxxx" | qsw add intl1 --key - --region global
-```
 
-### 2. 批量导入 Key
-
-支持文本（每行一个 `key`、`name=key`、`name,key,region,note`）或 JSON 数组：
-
-```powershell
-qsw import .\keys.txt
-```
-
-### 3. 查看所有账号积分
-
-```powershell
-# 实时并发查询并展示彩色进度条与表格
+# 2. 查看积分或打开交互式 TUI 面板
 qsw ls
-
-# 启动交互式 TUI 面板（方向键移动，Enter 切换，b 选最多积分，x 直接启动 qodercli）
 qsw
-```
 
-### 4. 切换账号或单次启动 qodercli
-
-Windows 可通过 `qsw use`、`qsw auto` 和 `qsw clear` 修改用户级环境变量。Windows 和 macOS 都可以用 `qsw run` 为本次启动的 `qodercli` 指定账号。
-
-```powershell
-# 全局切换 User 级 QODER_PERSONAL_ACCESS_TOKEN
+# 3. 切换账号或单次启动 qodercli
 qsw use work
-
-# 自动切换到剩余积分最多的健康账号
 qsw auto
-
-# 清除全局 PAT，恢复 ~/.qoder 本地浏览器登录
-qsw clear
-
-# 不修改全局环境变量，临时使用指定账号或最多积分账号启动 qodercli
 qsw run work
-qsw run --best
-qsw run --browser
-qsw run work -- -p "你好"
+qsw run --best -- -p "hello"
 ```
 
-macOS 可以在当前 zsh 或 Bash 窗口内切换。以下命令假设你在 `qsw` 的解压目录中：
+## 命令参考
 
-```sh
-# 在当前终端使用 work 账号
-eval "$(./qsw env work --shell bash)"
+全局选项：`--lang <zh|en>`（临时覆盖输出语言）。
 
-# 清除当前终端的 PAT，恢复浏览器登录
-eval "$(./qsw env --clear --shell bash)"
-```
+| 命令 | 别名 | 常用参数 | 说明 |
+| --- | --- | --- | --- |
+| `qsw` / `qsw tui` | — | — | 启动交互式 TUI 面板（默认命令） |
+| `qsw ls` | `list` | `--json`、`--no-refresh`、`--sort <remaining\|name\|usage\|region>` | 查询并展示账号积分列表 |
+| `qsw add [NAME]` | — | `--key <KEY\|->`、`--region <auto\|global\|cn>`、`--base-url`、`--note`、`--no-verify`、`--force` | 添加新账号（省略 `--key` 进入遮罩输入） |
+| `qsw import <FILE>` | — | `--region <auto\|global\|cn>`、`--no-verify`、`--force` | 从文本或 JSON 文件批量导入账号 |
+| `qsw edit <NAME>` | — | `--key`、`--region`、`--base-url`、`--clear-base-url`、`--note` | 修改已有账号配置 |
+| `qsw rename <OLD> <NEW>` | — | — | 重命名账号别名 |
+| `qsw rm <NAME>` | `remove`, `del` | — | 删除已保存账号 |
+| `qsw use [NAME]` | `switch` | `--best` | 切换 Windows User 级 PAT 至指定或最多积分账号 |
+| `qsw auto` | — | — | `qsw use --best` 的快捷方式 |
+| `qsw clear` | `logout` | — | 清除 User 级 PAT，恢复 `~/.qoder` 浏览器登录 |
+| `qsw run [NAME]` | — | `--best`、`--browser`、`-- <ARGS>...` | 不改全局环境，按指定账号或浏览器模式单次运行 `qodercli` |
+| `qsw env [NAME]` | — | `--clear`、`--shell <powershell\|cmd\|bash>` | 输出在当前 Shell 设置或清除 PAT 的语句 |
+| `qsw init <SHELL>` | — | `--install`、`--profile-path <PATH>` | 输出 Shell 包装脚本或安装到 PowerShell Profile |
+| `qsw status` | `current` | `--verify-cli`、`--json` | 查看当前生效认证源与环境变量同步状态 |
+| `qsw doctor [NAME]` | — | `--raw` | 诊断 `qodercli` 路径、OpenAPI 连通性与脱敏接口响应 |
+| `qsw lang [zh\|en]` | — | — | 查看或持久化默认界面语言 |
+| `qsw update` | `upgrade` | `--check`、`--version <TAG>`、`--force` | 检测 GitHub 新版本或原地在线更新 |
 
-### 5. 让 Windows PowerShell 窗口立即同步切换（推荐）
+`qsw import` 支持以下格式（文本格式自动忽略 `#`、`//` 注释行）：
 
-由于子进程无法直接修改父终端的进程级环境变量，建议执行一次安装命令将 `qsw` 包装函数写入你的 PowerShell `$PROFILE`（幂等更新）：
+- 每行单个密钥：`pt-xxxx`
+- 键值对：`work=pt-xxxx`
+- 逗号分隔：`cn-dev, pt-xxxx, cn, 备注信息`
+- JSON 数组：字符串数组或包含 `name`、`key`/`token`/`personal_token`、`region`、`note` 的对象数组
+
+## Shell 集成
+
+### Windows PowerShell
+
+将自动同步函数写入 `$PROFILE`（幂等更新），此后执行 `qsw use` / `qsw auto` / `qsw clear` 或在 TUI 中切换后，当前终端的 `$env:QODER_PERSONAL_ACCESS_TOKEN` 会立即同步：
 
 ```powershell
 qsw init powershell --install
 . $PROFILE
 ```
 
-此后每次执行 `qsw use` / `qsw auto` / `qsw clear` / TUI 内按 `Enter` 或 `b`，当前终端的 `$env:QODER_PERSONAL_ACCESS_TOKEN` 都会立即同步生效。
-
-如果不修改 `$PROFILE`，也可以手动在当前终端执行：
+不修改 `$PROFILE` 时，可在当前会话手动生效：
 
 ```powershell
-# PowerShell
 qsw env work --shell powershell | Invoke-Expression
+```
 
-# CMD（注意 Qoder CLI 要求 CMD 下变量值不能带引号，工具已自动处理）
+### Windows CMD
+
+```bat
 for /f "delims=" %i in ('qsw env work --shell cmd') do %i
 ```
 
-### 6. 中英文界面切换
+### macOS (zsh / Bash)
 
-工具默认使用简体中文界面，支持以下三种方式切换中英文：
+```sh
+# 在当前终端使用指定账号
+eval "$(qsw env work --shell bash)"
 
-```powershell
-# 查看或持久化默认界面语言（zh / en）
-qsw lang
-qsw lang en
-qsw lang zh
-
-# 临时单次覆盖语言（也支持环境变量 QSW_LANG=en）
-qsw ls --lang en
+# 清除当前终端 PAT，恢复浏览器登录
+eval "$(qsw env --clear --shell bash)"
 ```
 
-在交互式 TUI 面板中，直接按 **`l`** 键即可一键实时切换中英文并自动持久化保存。
+## TUI 快捷键
 
-### 7. 状态排查与诊断
+| 按键 | 操作 |
+| --- | --- |
+| `↑` / `↓` 或 `k` / `j` | 上下移动选中的账号 |
+| `Enter` | 切换全局 User 级 PAT 至选中账号 |
+| `x` | 退出面板并使用选中账号启动 `qodercli` |
+| `b` | 自动切换至剩余积分最多的健康账号 |
+| `r` | 并发刷新所有账号积分 |
+| `a` | 新增账号（`Tab` 切字段，`←`/`→`/`空格` 切区域，`Enter` 保存） |
+| `d` / `Delete` | 移除选中账号（需二次确认） |
+| `s` | 循环切换排序方式（剩余积分 / 别名 / 使用率 / 区域） |
+| `c` | 清除全局 User 级 PAT |
+| `u` | 检测新版本或直接执行在线更新 |
+| `l` | 切换简体中文 / English 界面并保存 |
+| `q` / `Esc` / `Ctrl+C` | 退出面板 |
+
+## 在线更新
 
 ```powershell
-qsw status --verify-cli
-qsw doctor
-qsw doctor work --raw
+# 仅检查是否有新版本
+qsw update --check
+
+# 检测并下载安装最新版本（经 SHA256 校验后原地替换）
+qsw update
+
+# 安装指定版本 tag（加 --force 可强制重装同版本）
+qsw update --version v0.1.0 --force
 ```
+
+`qsw ls`（非 `--json` 模式）与 TUI 面板会在后台自动进行版本检测（12 小时缓存节流，网络异常静默降级）。
+
+## 配置与环境变量
+
+本地数据保存在系统配置目录下的 `qoder-switch/`（可通过 `QSW_CONFIG_DIR` 覆盖）：
+
+- `accounts.json`：已保存账号、额度缓存与工具设置（类 Unix 下以 `0600` 权限写入）。
+- `update-check.json`：最近一次版本检测缓存。
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `QODER_PERSONAL_ACCESS_TOKEN` | Qoder CLI 读取的个人访问令牌（进程级优先于 User 级） |
+| `QSW_CONFIG_DIR` | 自定义配置与缓存存储目录 |
+| `QSW_LANG` | 临时覆盖界面语言（`zh` / `en`） |
+| `QSW_NO_UPDATE_CHECK` | 设为 `1` / `true` / `yes` 关闭自动后台更新检测 |
+| `GITHUB_TOKEN` / `GH_TOKEN` | 可选，用于提高请求 GitHub Releases API 的速率限制 |
