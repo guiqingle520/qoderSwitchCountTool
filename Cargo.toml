@@ -1,6 +1,6 @@
 [package]
 name = "qoder-switch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "View Qoder CLI account credits and switch Personal Access Tokens across Global and CN regions"
 
@@ -23,6 +23,10 @@ owo-colors = "4"
 anyhow = "1"
 futures = "0.3"
 rpassword = "7"
+sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

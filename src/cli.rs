@@ -234,4 +234,21 @@ pub enum Commands {
         #[arg(value_enum)]
         language: Option<Language>,
     },
+
+    // === 在线版本检测与自更新 ===
+    /// Check for updates or self-update qsw from GitHub Releases
+    #[command(visible_alias = "upgrade")]
+    Update {
+        /// Only check whether a newer release is available without installing
+        #[arg(long)]
+        check: bool,
+
+        /// Install a specific release tag (e.g., v0.2.0)
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Re-download and reinstall even if already on the target version
+        #[arg(long)]
+        force: bool,
+    },
 }

@@ -11,6 +11,7 @@ mod models;
 mod runner;
 mod store;
 mod tui;
+mod updater;
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -41,6 +42,10 @@ use crate::store::{
     next_default_name, parse_import_content, remove_account, rename_account, save_config,
 };
 use crate::tui::{run_tui, TuiExitAction};
+use crate::updater::{
+    cached_available_update, check_for_update_background, check_update, cleanup_old_binary,
+    download_and_install_update, CURRENT_VERSION,
+};
 
 // 程序异步入口：统一捕获运行错误并以红色前缀打印到标准错误后退出
 #[tokio::main]
@@ -53,6 +58,9 @@ async fn main() {
 
 // 解析 CLI、确定生效语言并分发至对应子命令
 async fn run() -> Result<()> {
+    // 清理上次 Windows 在线更新可能残留的 `.old` 备份二进制
+    cleanup_old_binary();
+
     let cli = Cli::parse();
     let mut cfg = load_config()?;
     // 界面语言生效优先级：`--lang` 参数 > `QSW_LANG` 环境变量 > 配置文件持久化语言
@@ -66,14 +74,21 @@ async fn run() -> Result<()> {
     match cli.command.unwrap_or(Commands::Tui) {
         Commands::Tui => {
             let action = run_tui(cfg.clone(), client, lang).await?;
-            // 若用户在 TUI 中按下 `x`，会在完全释放终端后再在此处启动目标账号对应的 qodercli
-            if let TuiExitAction::RunAccount(acc) = action {
-                // 重新加载一次配置，确保感知到 TUI 运行期间修改的设置或区域信息
-                let latest_cfg = load_config().unwrap_or(cfg);
-                let cli_bin = resolve_cli_bin(&latest_cfg.settings, acc.effective_region());
-                let code = run_qodercli(&cli_bin, Some(&acc.key), &[])?;
-                if code != 0 {
-                    std::process::exit(code);
+            match action {
+                TuiExitAction::Quit => {}
+                // 若用户在 TUI 中按下 `x`，会在完全释放终端后再在此处启动目标账号对应的 qodercli
+                TuiExitAction::RunAccount(acc) => {
+                    // 重新加载一次配置，确保感知到 TUI 运行期间修改的设置或区域信息
+                    let latest_cfg = load_config().unwrap_or(cfg);
+                    let cli_bin = resolve_cli_bin(&latest_cfg.settings, acc.effective_region());
+                    let code = run_qodercli(&cli_bin, Some(&acc.key), &[])?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                // 若用户在 TUI 中按 `u` 确认升级，退出面板后在标准终端中展示更新进度并替换自身
+                TuiExitAction::Update => {
+                    handle_update(&cfg, false, None, false, lang).await?;
                 }
             }
         }
@@ -172,6 +187,13 @@ async fn run() -> Result<()> {
         Commands::Lang { language } => {
             handle_lang(&mut cfg, language)?;
         }
+        Commands::Update {
+            check,
+            version,
+            force,
+        } => {
+            handle_update(&cfg, check, version, force, lang).await?;
+        }
     }
 
     Ok(())
@@ -251,7 +273,21 @@ async fn handle_ls(
     let user_token = read_user_persistent_token().ok().flatten();
     let has_process_override = process_token.is_some();
 
-    let mut snapshots = refresh_snapshots(cfg, client, !no_refresh).await?;
+    let (mut snapshots, update_hint) = if json {
+        (refresh_snapshots(cfg, client, !no_refresh).await?, None)
+    } else if no_refresh {
+        (
+            refresh_snapshots(cfg, client, false).await?,
+            cached_available_update(),
+        )
+    } else {
+        // 表格展示模式下并发执行账号积分刷新与静默版本检测（受 12 小时缓存节流与 `QSW_NO_UPDATE_CHECK` 控制）
+        let (snaps_res, hint) = tokio::join!(
+            refresh_snapshots(cfg, client, true),
+            check_for_update_background(3, false)
+        );
+        (snaps_res?, hint)
+    };
     sort_snapshots(&mut snapshots, sort);
 
     if json {
@@ -268,6 +304,9 @@ async fn handle_ls(
                 "No Qoder accounts configured yet.\nAdd one with: qsw add <name> --key <PAT>\nOr import a file: qsw import keys.txt"
             ),
         }
+        if let Some(upd) = update_hint {
+            print!("{}", lang.ls_update_notice(&upd.latest_tag, CURRENT_VERSION));
+        }
         return Ok(());
     }
 
@@ -283,6 +322,9 @@ async fn handle_ls(
             lang
         )
     );
+    if let Some(upd) = update_hint {
+        print!("{}", lang.ls_update_notice(&upd.latest_tag, CURRENT_VERSION));
+    }
     Ok(())
 }
 
@@ -682,6 +724,121 @@ fn handle_lang(cfg: &mut AppConfig, language: Option<Language>) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+// 处理 `qsw update`：检查 GitHub 最新版本（或指定 tag），并按需下载校验后原地替换可执行文件
+async fn handle_update(
+    cfg: &AppConfig,
+    check_only: bool,
+    version: Option<String>,
+    force: bool,
+    lang: Language,
+) -> Result<()> {
+    match (lang, version.as_deref()) {
+        (Language::Zh, None) => println!("正在从 GitHub Releases 检查更新（当前版本 v{CURRENT_VERSION}）..."),
+        (Language::En, None) => println!("Checking GitHub Releases for updates (current v{CURRENT_VERSION})..."),
+        (Language::Zh, Some(v)) => println!("正在查询指定版本 {v}（当前版本 v{CURRENT_VERSION}）..."),
+        (Language::En, Some(v)) => println!("Looking up release {v} (current v{CURRENT_VERSION})..."),
+    }
+
+    let res = check_update(version.as_deref(), cfg.settings.timeout_secs).await?;
+    let published = res
+        .release
+        .published_at
+        .as_deref()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+
+    match lang {
+        Language::Zh => {
+            println!("当前版本 : v{}", res.current_version);
+            println!("目标版本 : {}{}", res.release.tag_name, published);
+            println!("发布页面 : {}", res.release.html_url);
+        }
+        Language::En => {
+            println!("Current  : v{}", res.current_version);
+            println!("Target   : {}{}", res.release.tag_name, published);
+            println!("Release  : {}", res.release.html_url);
+        }
+    }
+
+    if version.is_none() && !res.has_update && !force {
+        match lang {
+            Language::Zh => println!("当前已是最新版本（如需强制重装可追加 `--force`）。"),
+            Language::En => println!("Already up to date (pass `--force` to reinstall)."),
+        }
+        return Ok(());
+    }
+
+    if version.is_some() && res.release.version == CURRENT_VERSION && !force {
+        match lang {
+            Language::Zh => println!(
+                "当前已处于目标版本 {}（如需强制重装可追加 `--force`）。",
+                res.release.tag_name
+            ),
+            Language::En => println!(
+                "Already running target version {} (pass `--force` to reinstall).",
+                res.release.tag_name
+            ),
+        }
+        return Ok(());
+    }
+
+    // 展示精简版发布说明，避免控制台刷屏
+    let note_lines: Vec<&str> = res
+        .release
+        .body
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .take(12)
+        .collect();
+    if !note_lines.is_empty() {
+        println!();
+        for line in note_lines {
+            println!("  {line}");
+        }
+        println!();
+    }
+
+    if check_only {
+        match lang {
+            Language::Zh => {
+                if let Some(v) = version.as_deref() {
+                    println!("提示: 执行 `qsw update --version {v}` 即可下载并安装。");
+                } else {
+                    println!("提示: 发现新版本 {}，执行 `qsw update` 即可在线更新。", res.release.tag_name);
+                }
+            }
+            Language::En => {
+                if let Some(v) = version.as_deref() {
+                    println!("Run `qsw update --version {v}` to download and install.");
+                } else {
+                    println!("Update {} is available. Run `qsw update` to install.", res.release.tag_name);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let installed_path =
+        download_and_install_update(&res.release, cfg.settings.timeout_secs, lang).await?;
+    match lang {
+        Language::Zh => println!(
+            "{} 已更新至 {} ({})",
+            "OK".green().bold(),
+            res.release.tag_name,
+            installed_path.display()
+        ),
+        Language::En => println!(
+            "{} Updated to {} ({})",
+            "OK".green().bold(),
+            res.release.tag_name,
+            installed_path.display()
+        ),
+    }
+
     Ok(())
 }
 
