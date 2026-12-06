@@ -333,9 +333,23 @@ pub fn cached_available_update() -> Option<UpdateCheckCache> {
 }
 
 // 构造请求 GitHub REST API 的客户端与单次查询（带清晰 404 / 限流错误提示）
-async fn request_release_url(client: &reqwest::Client, url: &str) -> Result<(u16, String)> {
-    let mut req = client
+fn update_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("qoder-switch/", env!("CARGO_PKG_VERSION")))
+                .build()
+        })
+        .as_ref()
+        .map_err(|err| anyhow::anyhow!("Failed to initialize update HTTP client: {err}"))
+}
+
+async fn request_release_url(url: &str, timeout: Duration) -> Result<(u16, String)> {
+    let mut req = update_http_client()?
         .get(url)
+        .timeout(timeout)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
 
@@ -359,15 +373,12 @@ async fn request_release_url(client: &reqwest::Client, url: &str) -> Result<(u16
 pub async fn fetch_release(target_version: Option<&str>, timeout_secs: u64) -> Result<ReleaseInfo> {
     let api_base = github_api_base();
     let repo = github_repo();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs.max(3)))
-        .user_agent(format!("qoder-switch/{CURRENT_VERSION}"))
-        .build()?;
+    let timeout = Duration::from_secs(timeout_secs.max(3));
 
     let (status, body) = match target_version {
         None => {
             let url = format!("{api_base}/repos/{repo}/releases/latest");
-            request_release_url(&client, &url).await?
+            request_release_url(&url, timeout).await?
         }
         Some(raw) => {
             let trimmed = raw.trim();
@@ -380,11 +391,11 @@ pub async fn fetch_release(target_version: Option<&str>, timeout_secs: u64) -> R
                 format!("v{trimmed}")
             };
             let url = format!("{api_base}/repos/{repo}/releases/tags/{normalized}");
-            let (st, txt) = request_release_url(&client, &url).await?;
+            let (st, txt) = request_release_url(&url, timeout).await?;
             // 若带 `v` 的 tag 未找到且用户输入原本不带 `v`，则回退查询原始 tag 名称
             if st == 404 && normalized != trimmed {
                 let fallback_url = format!("{api_base}/repos/{repo}/releases/tags/{trimmed}");
-                request_release_url(&client, &fallback_url).await?
+                request_release_url(&fallback_url, timeout).await?
             } else {
                 (st, txt)
             }
@@ -424,7 +435,7 @@ pub async fn check_update(target_version: Option<&str>, timeout_secs: u64) -> Re
             latest_version: release.version.clone(),
             html_url: release.html_url.clone(),
         };
-        let _ = save_update_cache(&cache);
+        let _ = tokio::task::spawn_blocking(move || save_update_cache(&cache)).await;
     }
 
     Ok(UpdateCheckResult {
@@ -446,7 +457,11 @@ pub async fn check_for_update_background(
         return None;
     }
 
-    let existing_cache = load_update_cache().ok().flatten();
+    let existing_cache = tokio::task::spawn_blocking(load_update_cache)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
     if !force_refresh {
         if let Some(ref cache) = existing_cache {
             let age_secs = Utc::now().signed_duration_since(cache.checked_at).num_seconds();
@@ -740,10 +755,8 @@ pub async fn download_and_install_update(
         })?;
 
     // 下载资产时绝不附带 GitHub Authorization 请求头，防止重定向到对象存储 CDN 时触发 400/403
-    let dl_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs.max(120)))
-        .user_agent(format!("qoder-switch/{CURRENT_VERSION}"))
-        .build()?;
+    let dl_client = update_http_client()?;
+    let timeout = Duration::from_secs(timeout_secs.max(120));
 
     match lang {
         Language::Zh => println!(
@@ -758,6 +771,7 @@ pub async fn download_and_install_update(
 
     let archive_resp = dl_client
         .get(&asset.browser_download_url)
+        .timeout(timeout)
         .send()
         .await
         .with_context(|| format!("Failed downloading {}", asset.browser_download_url))?
@@ -769,18 +783,20 @@ pub async fn download_and_install_update(
         .context("Failed reading downloaded archive stream")?;
 
     // 若 Release 附带了 `SHA256SUMS.txt` 则一并下载，结合 `asset.digest` 进行交叉校验
-    let sums_text = if let Some(sums_asset) = release.assets.iter().find(|a| a.name == "SHA256SUMS.txt") {
-        let resp = dl_client
-            .get(&sums_asset.browser_download_url)
-            .send()
-            .await
-            .context("Failed downloading SHA256SUMS.txt")?
-            .error_for_status()
-            .context("HTTP error while downloading SHA256SUMS.txt")?;
-        Some(resp.text().await.context("Failed reading SHA256SUMS.txt")?)
-    } else {
-        None
-    };
+    let sums_text =
+        if let Some(sums_asset) = release.assets.iter().find(|a| a.name == "SHA256SUMS.txt") {
+            let resp = dl_client
+                .get(&sums_asset.browser_download_url)
+                .timeout(timeout)
+                .send()
+                .await
+                .context("Failed downloading SHA256SUMS.txt")?
+                .error_for_status()
+                .context("HTTP error while downloading SHA256SUMS.txt")?;
+            Some(resp.text().await.context("Failed reading SHA256SUMS.txt")?)
+        } else {
+            None
+        };
 
     match lang {
         Language::Zh => println!("正在校验 SHA256 完整性..."),

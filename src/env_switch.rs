@@ -106,8 +106,14 @@ pub fn read_user_persistent_tokens() -> Result<EnvTokenSet> {
 }
 
 /// 按账号区域将令牌持久化写入对应 Windows User 级环境变量并广播变更通知。
-#[cfg(windows)]
 pub fn set_user_persistent_token_for(region: Region, token: &str) -> Result<()> {
+    write_user_persistent_token_for(region, token)?;
+    broadcast_env_change();
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn write_user_persistent_token_for(region: Region, token: &str) -> Result<()> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
@@ -119,21 +125,27 @@ pub fn set_user_persistent_token_for(region: Region, token: &str) -> Result<()> 
 
     env_key
         .set_value(var_name, &token)
-        .with_context(|| format!("Failed to write {var_name} to HKCU\\Environment"))?;
-
-    broadcast_env_change();
-    Ok(())
+        .with_context(|| format!("Failed to write {var_name} to HKCU\\Environment"))
 }
 
 /// 非 Windows 平台不支持写入 Windows 注册表，提示改用 `qsw env` 在当前 Shell 生效。
 #[cfg(not(windows))]
-pub fn set_user_persistent_token_for(_region: Region, _token: &str) -> Result<()> {
-    anyhow::bail!("Windows Registry persistence is only available on Windows; use `qsw env` instead")
+pub fn write_user_persistent_token_for(_region: Region, _token: &str) -> Result<()> {
+    anyhow::bail!(
+        "Windows Registry persistence is only available on Windows; use `qsw env` instead"
+    )
 }
 
 /// 从 Windows User 级环境变量删除指定范围（`All` 时同时删除双区域）PAT 并广播通知。
-#[cfg(windows)]
 pub fn clear_user_persistent_token_for(scope: RegionScope) -> Result<()> {
+    if delete_user_persistent_token_for(scope)? {
+        broadcast_env_change();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn delete_user_persistent_token_for(scope: RegionScope) -> Result<bool> {
     use std::io::ErrorKind;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
     use winreg::RegKey;
@@ -148,7 +160,7 @@ pub fn clear_user_persistent_token_for(scope: RegionScope) -> Result<()> {
     let env_key = match hkcu.open_subkey_with_flags("Environment", KEY_QUERY_VALUE | KEY_SET_VALUE)
     {
         Ok(k) => k,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).context("Failed to open HKCU\\Environment for deletion"),
     };
 
@@ -162,14 +174,21 @@ pub fn clear_user_persistent_token_for(scope: RegionScope) -> Result<()> {
         }
     }
 
-    broadcast_env_change();
-    Ok(())
+    Ok(true)
 }
 
 /// 非 Windows 平台无 User 级注册表项需要清理，直接返回成功。
 #[cfg(not(windows))]
-pub fn clear_user_persistent_token_for(_scope: RegionScope) -> Result<()> {
-    Ok(())
+pub fn delete_user_persistent_token_for(_scope: RegionScope) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(windows))]
+fn broadcast_env_change() {}
+
+pub fn notify_env_change_in_background() {
+    #[cfg(windows)]
+    tokio::task::spawn_blocking(broadcast_env_change);
 }
 
 // 向顶层窗口广播 `WM_SETTINGCHANGE("Environment")`，使 Explorer 与新开进程即时感知环境变量更新。

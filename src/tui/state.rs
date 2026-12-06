@@ -1,17 +1,18 @@
 //! TUI 应用运行时状态、区域页签与后台消息定义模块。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
 use ratatui::style::Color;
 use ratatui::widgets::TableState;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
-use crate::api::{AccountFetchResult, QoderClient};
+use crate::api::{AccountFetchResult, QoderClient, MAX_CONCURRENT_ACCOUNT_FETCHES};
 use crate::env_switch::{
-    clear_user_persistent_token_for, read_process_tokens, read_user_persistent_tokens,
-    set_user_persistent_token_for,
+    delete_user_persistent_token_for, notify_env_change_in_background, read_process_tokens,
+    read_user_persistent_tokens, write_user_persistent_token_for,
 };
 use crate::format::format_credits;
 use crate::i18n::Language;
@@ -19,15 +20,15 @@ use crate::models::{
     pick_best_account, sort_snapshots, AccountRecord, AccountSnapshot, AppConfig, EnvTokenSet,
     FetchState, Region, RegionScope, SortBy,
 };
-use crate::store::{add_account, remove_account, save_config};
+use crate::runner::{configured_cli_bin, resolve_cli_bin};
+use crate::store::{add_account, remove_account};
 use crate::updater::{
-    cached_available_update, check_for_update_background, check_update, UpdateCheckCache,
-    CURRENT_VERSION,
+    check_for_update_background, check_update, UpdateCheckCache, CURRENT_VERSION,
 };
 
 use super::modal_add::AddModalState;
-use super::modal_run_dir::RunDirModalState;
-use super::TuiExitAction;
+use super::modal_run_dir::{DirLoad, RunDirModalState};
+use super::save::ConfigSaver;
 
 // 后台异步任务向 TUI 主事件循环发送的更新消息
 #[derive(Debug)]
@@ -41,7 +42,25 @@ pub(super) enum TuiMessage {
         result: std::result::Result<Option<UpdateCheckCache>, String>,
         manual: bool,
     },
-    DirPicked(std::result::Result<Option<PathBuf>, String>),
+    CliBinResolved {
+        tab: RegionTab,
+        revision: u64,
+        bin: String,
+    },
+    SaveFailed {
+        revision: u64,
+        error: String,
+    },
+    UserTokensLoaded(EnvTokenSet),
+    DirLoaded {
+        request_id: u64,
+        recent: Option<Vec<String>>,
+        result: Result<DirLoad, String>,
+    },
+    DirPicked {
+        request_id: u64,
+        result: Result<Option<PathBuf>, String>,
+    },
 }
 
 // TUI 主面板顶部的区域页签（隔离 Qoder 国际版与 Qoder CN 国内版）
@@ -52,6 +71,10 @@ pub(super) enum RegionTab {
 }
 
 impl RegionTab {
+    fn index(self) -> usize {
+        usize::from(self == Self::China)
+    }
+
     pub(super) fn as_region(self) -> Region {
         match self {
             RegionTab::Global => Region::Global,
@@ -102,12 +125,17 @@ pub(super) struct TuiApp {
     pub(super) config: AppConfig,
     pub(super) lang: Language,
     pub(super) snapshots: Vec<AccountSnapshot>,
+    global_indices: Vec<usize>,
+    china_indices: Vec<usize>,
+    sort_pending: bool,
+    save_pending: bool,
     pub(super) active_tab: RegionTab,
     pub(super) global_table_state: TableState,
     pub(super) china_table_state: TableState,
     pub(super) sort_by: SortBy,
     pub(super) process_tokens: EnvTokenSet,
     pub(super) user_tokens: EnvTokenSet,
+    user_token_edits: [bool; 2],
     pub(super) in_flight: usize,
     pub(super) spinner_idx: usize,
     pub(super) last_refresh: Option<String>,
@@ -115,7 +143,15 @@ pub(super) struct TuiApp {
     pub(super) modal: Modal,
     pub(super) available_update: Option<UpdateCheckCache>,
     pub(super) checking_update: bool,
-    pub(super) client: QoderClient,
+    pub(super) cli_bin_global: String,
+    pub(super) cli_bin_cn: String,
+    cli_bin_settings: Option<(String, Option<String>)>,
+    cli_bin_revisions: [u64; 2],
+    pub(super) hotkeys: String,
+    pub(super) dir_request_id: u64,
+    client: QoderClient,
+    refresh_limiter: Arc<Semaphore>,
+    pub(super) saver: ConfigSaver,
     pub(super) tx: mpsc::UnboundedSender<TuiMessage>,
 }
 
@@ -128,7 +164,7 @@ impl TuiApp {
         tx: mpsc::UnboundedSender<TuiMessage>,
     ) -> Self {
         let process_tokens = read_process_tokens();
-        let user_tokens = read_user_persistent_tokens().unwrap_or_default();
+        let user_tokens = EnvTokenSet::default();
         let mut snapshots: Vec<AccountSnapshot> = config
             .accounts
             .iter()
@@ -138,12 +174,9 @@ impl TuiApp {
 
         sort_snapshots(&mut snapshots, SortBy::Remaining);
 
-        let has_global = snapshots
-            .iter()
-            .any(|s| RegionTab::Global.matches_account(&s.account));
-        let has_china = snapshots
-            .iter()
-            .any(|s| RegionTab::China.matches_account(&s.account));
+        let (global_indices, china_indices) = Self::partition_indices(&snapshots);
+        let has_global = !global_indices.is_empty();
+        let has_china = !china_indices.is_empty();
 
         let active_tab = if has_global {
             RegionTab::Global
@@ -163,26 +196,46 @@ impl TuiApp {
             china_table_state.select(Some(0));
         }
 
-        let available_update = cached_available_update();
+        let cli_bin_global = configured_cli_bin(&config.settings, Region::Global).to_owned();
+        let cli_bin_cn = configured_cli_bin(&config.settings, Region::China).to_owned();
+        let hotkeys = lang.tui_hotkeys(if active_tab == RegionTab::China {
+            &cli_bin_cn
+        } else {
+            &cli_bin_global
+        });
+        let saver = ConfigSaver::new(tx.clone());
 
         Self {
             config,
             lang,
             snapshots,
+            global_indices,
+            china_indices,
+            sort_pending: false,
+            save_pending: false,
             active_tab,
             global_table_state,
             china_table_state,
             sort_by: SortBy::Remaining,
             process_tokens,
             user_tokens,
+            user_token_edits: [false; 2],
             in_flight: 0,
             spinner_idx: 0,
             last_refresh: None,
             toast: None,
             modal: Modal::None,
-            available_update,
+            available_update: None,
             checking_update: false,
+            cli_bin_global,
+            cli_bin_cn,
+            cli_bin_settings: None,
+            cli_bin_revisions: [0; 2],
+            hotkeys,
+            dir_request_id: 0,
             client,
+            refresh_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_ACCOUNT_FETCHES)),
+            saver,
             tx,
         }
     }
@@ -192,23 +245,32 @@ impl TuiApp {
         self.toast = Some((msg.into(), is_error, Instant::now()));
     }
 
-    pub(super) fn tab_indices(&self, tab: RegionTab) -> Vec<usize> {
-        self.snapshots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, s)| tab.matches_account(&s.account).then_some(idx))
-            .collect()
+    fn partition_indices(snapshots: &[AccountSnapshot]) -> (Vec<usize>, Vec<usize>) {
+        let mut global = Vec::new();
+        let mut china = Vec::new();
+        for (idx, snap) in snapshots.iter().enumerate() {
+            if RegionTab::Global.matches_account(&snap.account) {
+                global.push(idx);
+            } else {
+                china.push(idx);
+            }
+        }
+        (global, china)
     }
 
-    pub(super) fn active_indices(&self) -> Vec<usize> {
+    pub(super) fn tab_indices(&self, tab: RegionTab) -> &[usize] {
+        match tab {
+            RegionTab::Global => &self.global_indices,
+            RegionTab::China => &self.china_indices,
+        }
+    }
+
+    pub(super) fn active_indices(&self) -> &[usize] {
         self.tab_indices(self.active_tab)
     }
 
     pub(super) fn tab_count(&self, tab: RegionTab) -> usize {
-        self.snapshots
-            .iter()
-            .filter(|s| tab.matches_account(&s.account))
-            .count()
+        self.tab_indices(tab).len()
     }
 
     pub(super) fn table_state_for(&self, tab: RegionTab) -> &TableState {
@@ -225,8 +287,96 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn active_cli_bin(&self) -> String {
-        crate::runner::resolve_cli_bin(&self.config.settings, self.active_tab.as_region())
+    pub(super) fn cli_bin_for(&self, region: Region) -> &str {
+        if region == Region::China {
+            &self.cli_bin_cn
+        } else {
+            &self.cli_bin_global
+        }
+    }
+
+    pub(super) fn active_cli_bin(&self) -> &str {
+        self.cli_bin_for(self.active_tab.as_region())
+    }
+
+    fn update_hotkeys(&mut self) {
+        self.hotkeys = self.lang.tui_hotkeys(self.active_cli_bin());
+    }
+
+    pub(super) fn refresh_cli_bins(&mut self) {
+        let settings = &self.config.settings;
+        let sources = (settings.cli_bin.clone(), settings.cn_cli_bin.clone());
+        let (global_changed, china_changed) =
+            self.cli_bin_settings.as_ref().map_or((true, true), |prev| {
+                (prev.0 != sources.0, prev.1 != sources.1)
+            });
+        if !global_changed && !china_changed {
+            return;
+        }
+        self.cli_bin_settings = Some(sources);
+        for (tab, changed) in [
+            (RegionTab::Global, global_changed),
+            (RegionTab::China, china_changed),
+        ] {
+            if !changed {
+                continue;
+            }
+            let configured = configured_cli_bin(settings, tab.as_region()).to_owned();
+            match tab {
+                RegionTab::Global => self.cli_bin_global = configured,
+                RegionTab::China => self.cli_bin_cn = configured,
+            }
+            self.cli_bin_revisions[tab.index()] += 1;
+            let revision = self.cli_bin_revisions[tab.index()];
+            let settings = settings.clone();
+            let tx = self.tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let bin = resolve_cli_bin(&settings, tab.as_region());
+                let _ = tx.send(TuiMessage::CliBinResolved { tab, revision, bin });
+            });
+        }
+        self.update_cli_labels();
+    }
+
+    pub(super) fn apply_cli_bin(&mut self, tab: RegionTab, revision: u64, bin: String) -> bool {
+        if revision != self.cli_bin_revisions[tab.index()]
+            || bin == self.cli_bin_for(tab.as_region())
+        {
+            return false;
+        }
+        match tab {
+            RegionTab::Global => self.cli_bin_global = bin,
+            RegionTab::China => self.cli_bin_cn = bin,
+        }
+        self.update_cli_labels();
+        true
+    }
+
+    fn update_cli_labels(&mut self) {
+        self.update_hotkeys();
+        if let Modal::RunDir(state) = &mut self.modal {
+            state
+                .cli_bin
+                .clone_from(if state.account.effective_region() == Region::China {
+                    &self.cli_bin_cn
+                } else {
+                    &self.cli_bin_global
+                });
+        }
+    }
+
+    fn queue_config_save(&mut self) {
+        self.save_pending = false;
+        self.refresh_cli_bins();
+        self.saver.queue(&self.config);
+    }
+
+    pub(super) fn apply_save_failure(&mut self, revision: u64, error: &str) -> bool {
+        if self.saver.is_latest(revision) {
+            self.set_toast(format!("Failed saving config: {error}"), true);
+            return true;
+        }
+        false
     }
 
     pub(super) fn selected_snapshot_for(&self, tab: RegionTab) -> Option<&AccountSnapshot> {
@@ -252,13 +402,14 @@ impl TuiApp {
 
     // 重排序或增删账号后，优先按原账号别名恢复指定页签的光标位置，否则钳制到合法下标
     fn restore_selection_for(&mut self, tab: RegionTab, preferred_name: Option<&str>) {
-        let indices = self.tab_indices(tab);
-        if indices.is_empty() {
+        let len = self.tab_count(tab);
+        if len == 0 {
             self.table_state_for_mut(tab).select(None);
             return;
         }
         if let Some(name) = preferred_name {
-            if let Some(row) = indices
+            if let Some(row) = self
+                .tab_indices(tab)
                 .iter()
                 .position(|&idx| self.snapshots[idx].account.name == name)
             {
@@ -268,7 +419,7 @@ impl TuiApp {
         }
         let current = self.table_state_for(tab).selected().unwrap_or(0);
         self.table_state_for_mut(tab)
-            .select(Some(current.min(indices.len() - 1)));
+            .select(Some(current.min(len - 1)));
     }
 
     pub(super) fn restore_all_selections(
@@ -285,6 +436,7 @@ impl TuiApp {
             return;
         }
         self.active_tab = tab;
+        self.update_hotkeys();
         self.restore_selection_for(tab, None);
     }
 
@@ -315,32 +467,32 @@ impl TuiApp {
                 snap.account.clone()
             })
             .collect();
-        for acc in &accounts {
+        for acc in accounts {
             self.spawn_refresh_for(acc);
         }
         self.set_toast(self.lang.toast_refreshing(), false);
     }
 
     // 为单个账号派生后台异步请求任务，完成后通过 channel 回传结果
-    pub(super) fn spawn_refresh_for(&mut self, account: &AccountRecord) {
+    fn spawn_refresh_for(&mut self, account: AccountRecord) {
         let client = self.client.clone();
         let tx = self.tx.clone();
-        let acc = account.clone();
-        let name = acc.name.clone();
-        let key = acc.key.clone();
+        let limiter = Arc::clone(&self.refresh_limiter);
         self.in_flight += 1;
 
         tokio::spawn(async move {
-            let result = Box::new(client.fetch_account(&acc).await);
-            let _ = tx.send(TuiMessage::AccountUpdated { name, key, result });
+            let result = Box::new(client.fetch_account_limited(&account, &limiter).await);
+            let _ = tx.send(TuiMessage::AccountUpdated {
+                name: account.name,
+                key: account.key,
+                result,
+            });
         });
     }
 
-    // 消费后台拉取结果：同时使用 `name && key` 匹配以防刷新的同时账号被删除或替换，全部请求结束后统一落盘
+    // 同时使用 `name && key` 匹配，避免更新刷新期间被删除或替换的账号。
     pub(super) fn apply_update(&mut self, name: &str, key: &str, res: AccountFetchResult) {
         self.in_flight = self.in_flight.saturating_sub(1);
-        let sel_glb = self.selected_name_for(RegionTab::Global);
-        let sel_cn = self.selected_name_for(RegionTab::China);
         let now = Utc::now();
 
         if let Some(cfg_acc) = self
@@ -349,10 +501,13 @@ impl TuiApp {
             .iter_mut()
             .find(|a| a.name == name && a.key == key)
         {
+            self.sort_pending = true;
             if let Some(reg) = res.detected_region {
+                self.save_pending |= cfg_acc.detected_region != Some(reg);
                 cfg_acc.detected_region = Some(reg);
             }
             if let Ok((ref quota, ref profile)) = res.outcome {
+                self.save_pending = true;
                 cfg_acc.cached_quota = Some(quota.clone());
                 if let Some(p) = profile {
                     cfg_acc.cached_profile = Some(p.clone());
@@ -384,15 +539,26 @@ impl TuiApp {
             }
         }
 
-        // 所有并发请求均已返回时记录刷新时间并保存最新缓存到配置文件
+        // 所有并发请求均已返回时记录刷新时间。
         if self.in_flight == 0 {
             self.last_refresh = Some(now.format("%H:%M:%S").to_string());
-            let _ = save_config(&self.config);
         }
+    }
 
+    pub(super) fn finish_data_batch(&mut self) -> bool {
+        if self.save_pending {
+            self.queue_config_save();
+        }
+        if !std::mem::take(&mut self.sort_pending) {
+            return false;
+        }
+        let sel_glb = self.selected_name_for(RegionTab::Global);
+        let sel_cn = self.selected_name_for(RegionTab::China);
         self.update_active_flags();
         sort_snapshots(&mut self.snapshots, self.sort_by);
+        (self.global_indices, self.china_indices) = Self::partition_indices(&self.snapshots);
         self.restore_all_selections(sel_glb.as_deref(), sel_cn.as_deref());
+        true
     }
 
     // 同步刷新所有快照上的进程级与 User 级激活标记（按国际/国内区域各自独立匹配）
@@ -406,6 +572,31 @@ impl TuiApp {
                 .user_tokens
                 .matches_region_key(eff, &snap.account.key);
         }
+    }
+
+    pub(super) fn load_user_tokens(&self) {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(tokens) = read_user_persistent_tokens() {
+                let _ = tx.send(TuiMessage::UserTokensLoaded(tokens));
+            }
+        });
+    }
+
+    pub(super) fn apply_user_tokens(&mut self, tokens: EnvTokenSet) -> bool {
+        let mut changed = false;
+        for (idx, region) in [Region::Global, Region::China].into_iter().enumerate() {
+            let token = tokens.for_region(region);
+            if !self.user_token_edits[idx] && token != self.user_tokens.for_region(region) {
+                self.user_tokens
+                    .set_for_region(region, token.map(str::to_owned));
+                changed = true;
+            }
+        }
+        if changed {
+            self.update_active_flags();
+        }
+        changed
     }
 
     // 判断账号区域是否尚未探测完成。
@@ -432,10 +623,13 @@ impl TuiApp {
     }
 
     // 按账号所属区域切换对应的全局 User 级 PAT 并刷新列表激活指示
-    pub(super) fn switch_to_account(&mut self, name: &str, key: &str, region: Region) {
-        match set_user_persistent_token_for(region, key) {
+    fn switch_to_account(&mut self, name: &str, key: &str, region: Region) -> bool {
+        match write_user_persistent_token_for(region, key) {
             Ok(()) => {
-                self.user_tokens.set_for_region(region, Some(key.to_string()));
+                notify_env_change_in_background();
+                self.user_token_edits[usize::from(region == Region::China)] = true;
+                self.user_tokens
+                    .set_for_region(region, Some(key.to_string()));
                 self.update_active_flags();
                 let has_override = self
                     .process_tokens
@@ -446,9 +640,11 @@ impl TuiApp {
                         .toast_switched(name, region.env_token_key(), has_override),
                     false,
                 );
+                true
             }
             Err(e) => {
                 self.set_toast(format!("Failed to switch key: {e}"), true);
+                false
             }
         }
     }
@@ -457,7 +653,7 @@ impl TuiApp {
     pub(super) fn try_switch_selected(&mut self, account: &AccountRecord) {
         if Self::is_region_unresolved(account) {
             self.set_toast(self.lang.toast_region_unresolved(&account.name), true);
-            self.spawn_refresh_for(account);
+            self.spawn_refresh_for(account.clone());
             return;
         }
         self.switch_to_account(
@@ -472,8 +668,8 @@ impl TuiApp {
         // 择优时跳过尚未解析出真实区域的 Auto 账号，避免把 CN 账号写进国际版变量
         let tab_snaps: Vec<AccountSnapshot> = self
             .active_indices()
-            .into_iter()
-            .map(|idx| self.snapshots[idx].clone())
+            .iter()
+            .map(|&idx| self.snapshots[idx].clone())
             .filter(|s| !Self::is_region_unresolved(&s.account))
             .collect();
         let best = pick_best_account(&tab_snaps).map(|s| {
@@ -486,15 +682,16 @@ impl TuiApp {
         });
         match best {
             Some((name, key, region, rem)) => {
-                self.switch_to_account(&name, &key, region);
-                self.set_toast(
-                    self.lang.toast_switched_best(
-                        &name,
-                        region.env_token_key(),
-                        &format_credits(rem),
-                    ),
-                    false,
-                );
+                if self.switch_to_account(&name, &key, region) {
+                    self.set_toast(
+                        self.lang.toast_switched_best(
+                            &name,
+                            region.env_token_key(),
+                            &format_credits(rem),
+                        ),
+                        false,
+                    );
+                }
             }
             None => {
                 self.set_toast(self.lang.toast_no_best(self.active_tab.as_region()), true);
@@ -505,8 +702,12 @@ impl TuiApp {
     // 清除当前页签对应区域的 User 级 PAT，恢复回退到本地浏览器登录认证
     pub(super) fn clear_current_region(&mut self) {
         let region = self.active_tab.as_region();
-        match clear_user_persistent_token_for(RegionScope::from_region(region)) {
-            Ok(()) => {
+        match delete_user_persistent_token_for(RegionScope::from_region(region)) {
+            Ok(notify) => {
+                if notify {
+                    notify_env_change_in_background();
+                }
+                self.user_token_edits[usize::from(region == Region::China)] = true;
                 self.user_tokens.set_for_region(region, None);
                 self.update_active_flags();
                 self.set_toast(self.lang.toast_cleared(region), false);
@@ -519,11 +720,8 @@ impl TuiApp {
 
     // 循环切换排序方式并保持两个页签当前高亮账号不变
     pub(super) fn cycle_sort(&mut self) {
-        let sel_glb = self.selected_name_for(RegionTab::Global);
-        let sel_cn = self.selected_name_for(RegionTab::China);
         self.sort_by = self.sort_by.next();
-        sort_snapshots(&mut self.snapshots, self.sort_by);
-        self.restore_all_selections(sel_glb.as_deref(), sel_cn.as_deref());
+        self.sort_pending = true;
         self.set_toast(self.lang.toast_sorted(self.sort_by), false);
     }
 
@@ -531,7 +729,8 @@ impl TuiApp {
     pub(super) fn toggle_language(&mut self) {
         self.lang = self.lang.toggle();
         self.config.settings.language = self.lang;
-        let _ = save_config(&self.config);
+        self.update_hotkeys();
+        self.queue_config_save();
         self.set_toast(self.lang.toast_lang_toggled(), false);
     }
 
@@ -570,24 +769,27 @@ impl TuiApp {
         &mut self,
         result: std::result::Result<Option<UpdateCheckCache>, String>,
         manual: bool,
-    ) {
+    ) -> bool {
         self.checking_update = false;
         match result {
             Ok(Some(cache)) => {
                 let tag = cache.latest_tag.clone();
                 self.available_update = Some(cache);
                 self.set_toast(self.lang.toast_update_available(&tag), false);
+                true
             }
             Ok(None) => {
-                self.available_update = None;
+                let cleared = self.available_update.take().is_some();
                 if manual {
                     self.set_toast(self.lang.toast_up_to_date(CURRENT_VERSION), false);
                 }
+                manual || cleared
             }
             Err(err) => {
                 if manual {
                     self.set_toast(self.lang.toast_update_check_failed(&err), true);
                 }
+                manual
             }
         }
     }
@@ -607,9 +809,15 @@ impl TuiApp {
                     self.set_toast(format!("Delete failed: {err}"), true);
                     return;
                 }
-                let _ = save_config(&self.config);
+                self.queue_config_save();
+                let selections = [
+                    self.selected_name_for(RegionTab::Global),
+                    self.selected_name_for(RegionTab::China),
+                ];
                 self.snapshots.retain(|s| s.account.name != target_name);
-                self.restore_all_selections(None, None);
+                (self.global_indices, self.china_indices) =
+                    Self::partition_indices(&self.snapshots);
+                self.restore_all_selections(selections[0].as_deref(), selections[1].as_deref());
                 self.set_toast(self.lang.toast_deleted(&target_name), false);
             }
             crossterm::event::KeyCode::Char('n')
@@ -625,7 +833,7 @@ impl TuiApp {
     // 新增账号后把记录推入快照列表并触发后台刷新
     pub(super) fn commit_added_account(&mut self, record: AccountRecord) {
         let target_tab = RegionTab::from_region(record.effective_region());
-        self.active_tab = target_tab;
+        self.set_active_tab(target_tab);
 
         let mut snap = AccountSnapshot::from_record(
             record.clone(),
@@ -633,38 +841,19 @@ impl TuiApp {
             &self.user_tokens,
         );
         snap.state = FetchState::Loading;
+        let index = self.snapshots.len();
         self.snapshots.push(snap);
-        sort_snapshots(&mut self.snapshots, self.sort_by);
-        match target_tab {
-            RegionTab::Global => self.restore_all_selections(Some(&record.name), None),
-            RegionTab::China => self.restore_all_selections(None, Some(&record.name)),
-        }
+        let indices = match target_tab {
+            RegionTab::Global => &mut self.global_indices,
+            RegionTab::China => &mut self.china_indices,
+        };
+        indices.push(index);
+        let row = indices.len() - 1;
+        self.table_state_for_mut(target_tab).select(Some(row));
+        self.sort_pending = true;
         self.modal = Modal::None;
-        self.spawn_refresh_for(&record);
         self.set_toast(self.lang.toast_added(&record.name), false);
-    }
-
-    // 校验目标目录并返回退出 TUI 启动动作；`recent_dirs` 由外层真正成功 spawn CLI 后再写入，避免失败路径污染历史
-    pub(super) fn confirm_run_dir(&mut self, raw: &str) -> Option<TuiExitAction> {
-        let validated = match crate::runner::validate_working_dir(raw) {
-            Ok(dir) => dir,
-            Err(err) => {
-                if let Modal::RunDir(ref mut state) = self.modal {
-                    state.error = Some(err.to_string());
-                }
-                return None;
-            }
-        };
-
-        let account = match &self.modal {
-            Modal::RunDir(state) => state.account.clone(),
-            _ => return None,
-        };
-        self.modal = Modal::None;
-        Some(TuiExitAction::RunAccount {
-            account: Box::new(account),
-            working_dir: validated,
-        })
+        self.spawn_refresh_for(record);
     }
 
     // 保存新增账号（供 `modal_add` 复用的持久化入口）
@@ -673,13 +862,219 @@ impl TuiApp {
         record: AccountRecord,
     ) -> std::result::Result<(), String> {
         add_account(&mut self.config, record, false).map_err(|e| e.to_string())?;
-        save_config(&self.config).map_err(|e| format!("Failed saving config: {e}"))
+        self.queue_config_save();
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::tests::{account, test_app};
+
+    #[tokio::test]
+    async fn one_data_batch_repartitions_tabs_and_restores_selected_aliases() {
+        let alpha = account("Alpha", Region::Global);
+        let moving = account("Bravo", Region::Auto);
+        let selected = account("Charlie", Region::Global);
+        let china = account("China", Region::China);
+        let (mut app, _) = test_app(vec![selected.clone(), alpha.clone(), moving.clone(), china]);
+        let (tx, _) = mpsc::unbounded_channel();
+        app.saver = ConfigSaver::with_writer(tx, |_| Ok(()));
+        app.move_selection(2);
+        assert_eq!(app.selected_name().as_deref(), Some("Charlie"));
+        app.in_flight = 2;
+        app.apply_update(
+            &alpha.name,
+            &alpha.key,
+            AccountFetchResult {
+                detected_region: None,
+                outcome: Err("synthetic response".to_owned()),
+            },
+        );
+        app.apply_update(
+            &moving.name,
+            &moving.key,
+            AccountFetchResult {
+                detected_region: Some(Region::China),
+                outcome: Err("synthetic response".to_owned()),
+            },
+        );
+        app.cycle_sort();
+        assert_eq!(
+            app.tab_count(RegionTab::Global),
+            3,
+            "indices stay stable while data arrives"
+        );
+        assert!(app.finish_data_batch());
+        assert!(!app.finish_data_batch());
+        assert_eq!(app.tab_count(RegionTab::Global), 2);
+        assert_eq!(app.selected_name().as_deref(), Some("Charlie"));
+        app.set_active_tab(RegionTab::China);
+        assert_eq!(app.tab_count(RegionTab::China), 2);
+        assert_eq!(app.selected_name().as_deref(), Some("China"));
+        app.move_selection(1);
+        assert_eq!(app.selected_name().as_deref(), Some("Bravo"));
+        app.set_active_tab(RegionTab::Global);
+        assert_eq!(app.selected_name().as_deref(), Some("Charlie"));
+        app.saver.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_bin_and_hotkey_caches_ignore_obsolete_resolutions() {
+        let (mut app, mut rx) = test_app(vec![]);
+        assert_eq!(app.active_cli_bin(), "qodercli");
+        app.config.settings.cli_bin = "first-global".into();
+        app.config.settings.cn_cli_bin = Some("first-cn".into());
+        app.refresh_cli_bins();
+        let old_revision = app.cli_bin_revisions[0];
+        app.config.settings.cli_bin = "next-global".into();
+        app.refresh_cli_bins();
+        assert!(!app.apply_cli_bin(RegionTab::Global, old_revision, "stale-global".into()));
+        app.refresh_cli_bins();
+        assert_eq!(app.cli_bin_revisions, [old_revision + 1, old_revision]);
+        assert_eq!(app.active_cli_bin(), "next-global");
+        assert!(app.hotkeys.contains("next-global"));
+        app.set_active_tab(RegionTab::China);
+        assert_eq!(app.active_cli_bin(), "first-cn");
+        assert!(app.hotkeys.contains("first-cn"));
+        for _ in 0..3 {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let TuiMessage::CliBinResolved { tab, revision, bin } = message else {
+                panic!("expected CLI resolution");
+            };
+            assert!(!app.apply_cli_bin(tab, revision, bin));
+        }
+    }
+
+    #[tokio::test]
+    async fn old_save_failures_and_registry_reads_cannot_replace_new_state() {
+        let (mut app, _) = test_app(vec![]);
+        let (tx, _) = mpsc::unbounded_channel();
+        app.saver = ConfigSaver::with_writer(tx, |_| Ok(()));
+        app.config.settings.cli_bin = "fixture-global".into();
+        app.config.settings.cn_cli_bin = Some("fixture-cn".into());
+        app.toggle_language();
+        app.toggle_language();
+        assert!(!app.apply_save_failure(1, "old failure"));
+        assert!(!app.toast.as_ref().unwrap().1);
+        assert!(app.apply_save_failure(2, "latest failure"));
+        assert!(app.toast.as_ref().unwrap().1);
+
+        app.user_token_edits[0] = true;
+        let mut old_tokens = EnvTokenSet::default();
+        old_tokens.set_for_region(Region::Global, Some("synthetic-stale".into()));
+        old_tokens.set_for_region(Region::China, Some("synthetic-current".into()));
+        assert!(app.apply_user_tokens(old_tokens));
+        assert_eq!(app.user_tokens.for_region(Region::Global), None);
+        assert_eq!(
+            app.user_tokens.for_region(Region::China),
+            Some("synthetic-current")
+        );
+        app.saver.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_all_caps_real_loopback_account_requests() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        let limit = MAX_CONCURRENT_ACCOUNT_FETCHES;
+        let account_count = limit * 2;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let accounts = (0..account_count)
+            .map(|index| {
+                let mut record = account(&index.to_string(), Region::Global);
+                record.key = format!("jt-fixture-{index}");
+                record.base_url = Some(endpoint.clone());
+                record
+            })
+            .collect();
+        let (mut app, mut rx) = test_app(accounts);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let server = {
+            let gate = Arc::clone(&gate);
+            let peak = Arc::clone(&peak);
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                std::thread::scope(|workers| {
+                    for _ in 0..account_count * 2 {
+                        let mut stream = loop {
+                            match listener.accept() {
+                                Ok((stream, _)) => break stream,
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                    assert!(Instant::now() < deadline, "loopback request timeout");
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                Err(err) => panic!("loopback accept error: {err}"),
+                            }
+                        };
+                        let (seen, gate, active, peak) = (&seen_tx, &gate, &in_flight, &peak);
+                        workers.spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                            let mut lines = BufReader::new(&stream).lines();
+                            let request = lines.next().unwrap().unwrap();
+                            for line in lines {
+                                if line.unwrap().is_empty() {
+                                    break;
+                                }
+                            }
+                            if request.contains("/quota/usage ") {
+                                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(now, Ordering::SeqCst);
+                                let _ = seen.send(());
+                                let (open, wake) = &**gate;
+                                let _guard = wake.wait_timeout_while(
+                                    open.lock().unwrap(), Duration::from_secs(3), |open| !*open,
+                                ).unwrap();
+                                active.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            let body = r#"{"data":{"userType":"fixture","userQuota":{"total":100,"used":30}}}"#;
+                            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                        });
+                    }
+                });
+            })
+        };
+        app.refresh_all();
+        for _ in 0..limit {
+            tokio::time::timeout(Duration::from_secs(2), seen.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let extra = tokio::time::timeout(Duration::from_millis(60), seen.recv()).await;
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(
+            extra.is_err(),
+            "more accounts started while each permit was held"
+        );
+        for _ in 0..account_count {
+            let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let TuiMessage::AccountUpdated { result, .. } = message else {
+                panic!("expected an account update");
+            };
+            assert!(result.outcome.is_ok());
+        }
+        server.join().unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), limit);
+    }
 
     fn sample_account(name: &str, region: Region, detected: Option<Region>) -> AccountRecord {
         AccountRecord {

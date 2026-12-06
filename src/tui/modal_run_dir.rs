@@ -12,8 +12,7 @@ use ratatui::Frame;
 use crate::i18n::Language;
 use crate::models::{clean_path_display, AccountRecord, AppSettings};
 use crate::runner::{
-    default_launch_dir, list_subdirectories, list_windows_drives, pick_directory_native,
-    resolve_cli_bin, validate_working_dir,
+    default_launch_dir, list_subdirectories, pick_directory_native, validate_working_dir,
 };
 
 use super::paste::{read_clipboard_text, sanitize_pasted_path};
@@ -21,7 +20,6 @@ use super::render::centered_rect;
 use super::state::{Modal, TuiApp, TuiMessage};
 use super::TuiExitAction;
 
-// 启动工作目录选择弹窗的焦点区域
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunDirFocus {
     Input,
@@ -29,269 +27,377 @@ pub(super) enum RunDirFocus {
     Browse,
 }
 
-// 启动 `qodercli` 工作目录选择弹窗状态
+enum DirRequest {
+    Initial(AppSettings),
+    Path(PathBuf),
+    Input(String),
+    Paste(String),
+    Drives,
+    Confirm(String),
+}
+
+#[derive(Debug)]
+pub(super) enum DirLoad {
+    Browse {
+        path: Option<PathBuf>,
+        entries: Result<(Vec<PathBuf>, bool), String>,
+    },
+    Confirm(PathBuf),
+    KeepBrowse,
+}
+
+impl DirRequest {
+    fn load(self) -> anyhow::Result<DirLoad> {
+        let path = match self {
+            Self::Initial(settings) => default_launch_dir(&settings),
+            Self::Path(path) => path,
+            Self::Input(raw) => validate_working_dir(&raw)?,
+            Self::Paste(raw) => match validate_working_dir(&raw) {
+                Ok(path) => path,
+                Err(_) => return Ok(DirLoad::KeepBrowse),
+            },
+            Self::Confirm(raw) => return Ok(DirLoad::Confirm(validate_working_dir(&raw)?)),
+            Self::Drives => {
+                #[cfg(windows)]
+                return Ok(DirLoad::Browse {
+                    path: None,
+                    entries: crate::runner::list_windows_drives()
+                        .map(|drives| (drives, false))
+                        .map_err(|err| format!("{err:#}")),
+                });
+                #[cfg(not(windows))]
+                return Ok(DirLoad::Browse {
+                    path: None,
+                    entries: Ok((vec!["/".into()], false)),
+                });
+            }
+        };
+        let entries = list_subdirectories(&path).map_err(|err| format!("{err:#}"));
+        Ok(DirLoad::Browse {
+            path: Some(path),
+            entries,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct RunDirModalState {
     pub(super) account: AccountRecord,
     pub(super) cli_bin: String,
     pub(super) input: String,
     pub(super) focus: RunDirFocus,
-    pub(super) recent_dirs: Vec<String>,
-    pub(super) recent_idx: usize,
-    pub(super) browse_dir: PathBuf,
-    pub(super) showing_drives: bool,
-    pub(super) browse_entries: Vec<PathBuf>,
-    pub(super) browse_idx: usize,
-    pub(super) picking_native: bool,
-    pub(super) error: Option<String>,
+    recent_dirs: Option<Vec<String>>,
+    recent_idx: usize,
+    browse_dir: PathBuf,
+    showing_drives: bool,
+    browse_entries: Vec<PathBuf>,
+    browse_idx: usize,
+    request_id: u64,
+    loading: bool,
+    confirming: bool,
+    sync_input: bool,
+    truncated: bool,
+    picking_native: bool,
+    error: Option<String>,
 }
 
 impl RunDirModalState {
-    // 根据当前上下文智能确定初始推荐目录，加载有效的最近历史与子目录列表
-    pub(super) fn new(account: AccountRecord, settings: &AppSettings) -> Self {
-        let cli_bin = resolve_cli_bin(settings, account.effective_region());
-        let initial_dir = default_launch_dir(settings);
-        let input = clean_path_display(&initial_dir);
-        let recent_dirs: Vec<String> = settings
-            .recent_dirs
-            .iter()
-            .filter(|d| Path::new(d).is_dir())
-            .cloned()
-            .collect();
-        let browse_entries = list_subdirectories(&initial_dir);
-
+    fn new(account: AccountRecord, cli_bin: String) -> Self {
         Self {
             account,
             cli_bin,
-            input,
+            input: String::new(),
             focus: RunDirFocus::Input,
-            recent_dirs,
+            recent_dirs: None,
             recent_idx: 0,
-            browse_dir: initial_dir,
+            browse_dir: PathBuf::new(),
             showing_drives: false,
-            browse_entries,
+            browse_entries: Vec::new(),
             browse_idx: 0,
+            request_id: 0,
+            loading: false,
+            confirming: false,
+            sync_input: false,
+            truncated: false,
             picking_native: false,
             error: None,
         }
     }
 
-    // 切换当前浏览目录并刷新子目录清单，可选同步更新上方路径输入框
-    pub(super) fn set_browse_dir(&mut self, dir: PathBuf, sync_input: bool) {
-        self.showing_drives = false;
-        self.browse_entries = list_subdirectories(&dir);
-        self.browse_idx = 0;
-        if sync_input {
-            self.input = clean_path_display(&dir);
-        }
-        self.browse_dir = dir;
-    }
-
-    pub(super) fn total_browse_rows(&self) -> usize {
-        if self.showing_drives {
+    fn total_browse_rows(&self) -> usize {
+        if self.loading || self.browse_dir.as_os_str().is_empty() && !self.showing_drives {
+            0
+        } else if self.showing_drives {
             self.browse_entries.len()
         } else {
-            // 索引 0 为 `.`（在此启动），索引 1 为 `..`（上级/磁盘列表）
-            2 + self.browse_entries.len()
+            2 + self.browse_entries.len() // "." and ".."
         }
     }
 
-    pub(super) fn next_focus(&self) -> RunDirFocus {
-        match self.focus {
-            RunDirFocus::Input => {
-                if self.recent_dirs.is_empty() {
-                    RunDirFocus::Browse
-                } else {
-                    RunDirFocus::Recent
-                }
+    fn recent_dirs(&self) -> &[String] {
+        self.recent_dirs.as_deref().unwrap_or_default()
+    }
+
+    fn tab_focus(&self, backwards: bool) -> RunDirFocus {
+        match (self.focus, backwards, self.recent_dirs().is_empty()) {
+            (RunDirFocus::Input, false, false) | (RunDirFocus::Browse, true, false) => {
+                RunDirFocus::Recent
             }
-            RunDirFocus::Recent => RunDirFocus::Browse,
-            RunDirFocus::Browse => RunDirFocus::Input,
+            (RunDirFocus::Input, _, _) | (RunDirFocus::Recent, false, _) => RunDirFocus::Browse,
+            _ => RunDirFocus::Input,
         }
     }
 
-    pub(super) fn prev_focus(&self) -> RunDirFocus {
-        match self.focus {
-            RunDirFocus::Input => RunDirFocus::Browse,
-            RunDirFocus::Recent => RunDirFocus::Input,
-            RunDirFocus::Browse => {
-                if self.recent_dirs.is_empty() {
-                    RunDirFocus::Input
-                } else {
-                    RunDirFocus::Recent
-                }
-            }
-        }
-    }
-
-    // 返回上级目录；若已在 Windows 盘符根目录则切换至磁盘列表
-    pub(super) fn go_parent_or_drives(&mut self) {
-        if self.showing_drives {
-            return;
-        }
-        if let Some(parent) = self.browse_dir.parent().map(Path::to_path_buf) {
-            self.set_browse_dir(parent, true);
-        } else if cfg!(windows) {
-            self.showing_drives = true;
-            self.browse_entries = list_windows_drives();
-            self.browse_idx = 0;
-        }
-    }
-
-    /// 应用粘贴进来的路径文本：整体替换输入框（无需先 `Ctrl+U` 清空），
-    /// 并在结果为有效目录时同步刷新下方目录浏览区。
-    ///
-    /// 返回是否同步刷新了浏览区，便于调用方与测试断言。
-    pub(super) fn apply_pasted_path(&mut self, raw: &str) -> bool {
-        let cleaned = sanitize_pasted_path(raw);
+    fn edit_input(&mut self) {
         self.error = None;
-        self.focus = RunDirFocus::Input;
-        self.input = cleaned;
-        if self.input.is_empty() {
-            return false;
+        self.sync_input = false;
+        if self.confirming {
+            // A pending confirmation must never launch after the user changes the input.
+            self.loading = false;
+            self.confirming = false;
         }
-        match validate_working_dir(&self.input) {
-            Ok(dir) => {
-                // 仅刷新浏览区，不再回写输入框，保留用户粘贴的原始（已清洗）文本
-                self.set_browse_dir(dir, false);
-                true
-            }
-            Err(_) => false,
+    }
+
+    fn parent_request(&self) -> Option<DirRequest> {
+        if self.showing_drives || self.browse_dir.as_os_str().is_empty() {
+            return None;
         }
+        self.browse_dir
+            .parent()
+            .map(|path| DirRequest::Path(path.to_path_buf()))
+            .or_else(|| cfg!(windows).then_some(DirRequest::Drives))
     }
 }
 
 impl TuiApp {
-    // 打开启动工作目录选择弹窗
     pub(super) fn open_run_dir_modal(&mut self, account: AccountRecord) {
-        let state = RunDirModalState::new(account, &self.config.settings);
-        self.modal = Modal::RunDir(Box::new(state));
+        let cli_bin = self.cli_bin_for(account.effective_region()).to_owned();
+        self.modal = Modal::RunDir(Box::new(RunDirModalState::new(account, cli_bin)));
+        self.spawn_dir_load(DirRequest::Initial(self.config.settings.clone()), true);
     }
 
-    // 在阻塞线程池中异步调用系统原生文件夹选择对话框，避免阻塞 TUI 事件循环
-    fn spawn_native_dir_picker(&mut self, initial_dir: Option<PathBuf>) {
+    fn spawn_dir_load(&mut self, request: DirRequest, sync_input: bool) {
+        let Modal::RunDir(state) = &mut self.modal else {
+            return;
+        };
+        self.dir_request_id += 1;
+        let request_id = self.dir_request_id;
+        state.request_id = request_id;
+        state.loading = true;
+        state.confirming = matches!(&request, DirRequest::Confirm(_));
+        state.sync_input = sync_input;
+        state.error = None;
+        if sync_input {
+            match &request {
+                DirRequest::Path(path) => state.input = clean_path_display(path),
+                DirRequest::Input(raw) => state.input.clone_from(raw),
+                _ => {}
+            }
+        }
+        let recent = state
+            .recent_dirs
+            .is_none()
+            .then(|| self.config.settings.recent_dirs.clone());
         let tx = self.tx.clone();
-        let prompt = self.lang.picker_prompt().to_string();
         tokio::task::spawn_blocking(move || {
-            let res = pick_directory_native(initial_dir.as_deref(), &prompt)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(TuiMessage::DirPicked(res));
+            let result = request.load().map_err(|err| format!("{err:#}"));
+            let recent = recent.map(|dirs| {
+                dirs.into_iter()
+                    .filter(|path| Path::new(path).is_dir())
+                    .collect()
+            });
+            let _ = tx.send(TuiMessage::DirLoaded {
+                request_id,
+                recent,
+                result,
+            });
         });
     }
 
-    // 接收原生文件夹选择结果并回填输入框与目录浏览器
-    pub(super) fn apply_picked_dir(&mut self, res: std::result::Result<Option<PathBuf>, String>) {
-        let Modal::RunDir(ref mut state) = self.modal else {
+    pub(super) fn apply_dir_load(
+        &mut self,
+        request_id: u64,
+        recent: Option<Vec<String>>,
+        result: Result<DirLoad, String>,
+    ) -> Option<TuiExitAction> {
+        let Modal::RunDir(state) = &mut self.modal else {
+            return None;
+        };
+        if !state.loading || state.request_id != request_id {
+            return None;
+        }
+        state.loading = false;
+        state.confirming = false;
+        if let Some(recent) = recent {
+            state.recent_dirs = Some(recent);
+        }
+        match result {
+            Ok(DirLoad::Browse { path, entries }) => {
+                if let Some(path) = path {
+                    state.showing_drives = false;
+                    if state.sync_input {
+                        state.input = clean_path_display(&path);
+                    }
+                    state.browse_dir = path;
+                } else if entries.is_ok() {
+                    state.showing_drives = true;
+                }
+                state.browse_idx = 0;
+                match entries {
+                    Ok((entries, truncated)) => {
+                        state.browse_entries = entries;
+                        state.truncated = truncated;
+                    }
+                    Err(error) => {
+                        state.browse_entries.clear();
+                        state.truncated = false;
+                        state.error = Some(error);
+                    }
+                }
+            }
+            Ok(DirLoad::Confirm(working_dir)) => {
+                let account = Box::new(state.account.clone());
+                self.modal = Modal::None;
+                return Some(TuiExitAction::RunAccount {
+                    account,
+                    working_dir,
+                });
+            }
+            Ok(DirLoad::KeepBrowse) => {}
+            Err(error) => state.error = Some(error),
+        }
+        None
+    }
+
+    pub(super) fn accepts_dir_load(&self, request_id: u64) -> bool {
+        matches!(&self.modal, Modal::RunDir(state) if state.loading && state.request_id == request_id)
+    }
+
+    fn spawn_native_dir_picker(&mut self) {
+        let Modal::RunDir(state) = &mut self.modal else {
             return;
         };
+        self.dir_request_id += 1;
+        let request_id = self.dir_request_id;
+        state.request_id = request_id;
+        state.picking_native = true;
+        state.error = None;
+        let input = state.input.clone();
+        let browse_dir = state.browse_dir.clone();
+        let tx = self.tx.clone();
+        let prompt = self.lang.picker_prompt();
+        self.set_toast(self.lang.modal_run_dir_picking(), false);
+        tokio::task::spawn_blocking(move || {
+            let initial_dir = validate_working_dir(&input)
+                .ok()
+                .or_else(|| browse_dir.is_dir().then_some(browse_dir));
+            let result = pick_directory_native(initial_dir.as_deref(), prompt)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(TuiMessage::DirPicked { request_id, result });
+        });
+    }
+
+    pub(super) fn apply_picked_dir(
+        &mut self,
+        request_id: u64,
+        result: Result<Option<PathBuf>, String>,
+    ) -> bool {
+        let Modal::RunDir(state) = &mut self.modal else {
+            return false;
+        };
+        if !state.picking_native || state.request_id != request_id {
+            return false;
+        }
         state.picking_native = false;
-        match res {
+        match result {
             Ok(Some(path)) => {
-                state.error = None;
-                let resolved = validate_working_dir(&path.to_string_lossy()).unwrap_or(path);
-                state.set_browse_dir(resolved, true);
                 state.focus = RunDirFocus::Input;
+                self.spawn_dir_load(DirRequest::Input(clean_path_display(&path)), true);
             }
-            Ok(None) => {
-                self.set_toast(self.lang.modal_run_dir_pick_cancelled(), false);
-            }
-            Err(err) => {
-                state.error = Some(err);
-            }
+            Ok(None) => self.set_toast(self.lang.modal_run_dir_pick_cancelled(), false),
+            Err(error) => state.error = Some(error),
+        }
+        true
+    }
+
+    pub(super) fn handle_run_dir_modal_paste(&mut self, text: &str) {
+        let Modal::RunDir(state) = &mut self.modal else {
+            return;
+        };
+        if state.picking_native {
+            return;
+        }
+        state.input = sanitize_pasted_path(text);
+        state.focus = RunDirFocus::Input;
+        state.edit_input();
+        if !state.input.is_empty() {
+            let input = state.input.clone();
+            self.spawn_dir_load(DirRequest::Paste(input), false);
         }
     }
 
-    // 处理 bracketed paste 或 Ctrl+V 送达的整段路径文本
-    pub(super) fn handle_run_dir_modal_paste(&mut self, text: &str) {
-        if let Modal::RunDir(ref mut state) = self.modal {
-            if state.picking_native {
+    pub(super) fn handle_run_dir_modal_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.close_active_modal();
+            return;
+        }
+        let Modal::RunDir(state) = &mut self.modal else {
+            return;
+        };
+        if state.picking_native {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('v' | 'V') => {
+                    if let Some(text) = read_clipboard_text() {
+                        self.handle_run_dir_modal_paste(&text);
+                    }
+                }
+                KeyCode::Char('o' | 'O') if !state.loading => self.spawn_native_dir_picker(),
+                KeyCode::Char('u' | 'U') if state.focus == RunDirFocus::Input => {
+                    state.input.clear();
+                    state.edit_input();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                state.focus = state.tab_focus(key.code == KeyCode::BackTab);
                 return;
             }
-            state.apply_pasted_path(text);
-        }
-    }
-
-    // 处理“选择工作目录”弹窗内的按键事件
-    pub(super) fn handle_run_dir_modal_key(&mut self, key: KeyEvent) -> Option<TuiExitAction> {
-        // Ctrl+V：读取系统剪贴板并按「整体替换输入框」规则粘贴
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-        {
-            if let Some(text) = read_clipboard_text() {
-                self.handle_run_dir_modal_paste(&text);
-            }
-            return None;
-        }
-
-        let Modal::RunDir(ref mut state) = self.modal else {
-            return None;
-        };
-
-        if key.code == KeyCode::Esc {
-            self.modal = Modal::None;
-            return None;
-        }
-
-        // Ctrl+O 调起系统原生文件夹选择器
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O'))
-        {
-            if !state.picking_native {
-                state.picking_native = true;
-                state.error = None;
-                let init = validate_working_dir(&state.input)
-                    .ok()
-                    .or_else(|| state.browse_dir.is_dir().then(|| state.browse_dir.clone()));
-                self.set_toast(self.lang.modal_run_dir_picking(), false);
-                self.spawn_native_dir_picker(init);
-            }
-            return None;
-        }
-
-        if state.picking_native {
-            return None;
-        }
-
-        match key.code {
-            KeyCode::Tab => {
-                state.focus = state.next_focus();
-                return None;
-            }
-            KeyCode::BackTab => {
-                state.focus = state.prev_focus();
-                return None;
-            }
+            KeyCode::Enter if state.loading => return,
             _ => {}
         }
-
-        match state.focus {
+        let focus_above_browse = if state.recent_dirs().is_empty() {
+            RunDirFocus::Input
+        } else {
+            RunDirFocus::Recent
+        };
+        let request = match state.focus {
             RunDirFocus::Input => match key.code {
-                KeyCode::Char('u') | KeyCode::Char('U')
-                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    state.input.clear();
-                    state.error = None;
-                }
                 KeyCode::Backspace => {
                     state.input.pop();
-                    state.error = None;
+                    state.edit_input();
+                    None
                 }
                 KeyCode::Down => {
-                    state.focus = if state.recent_dirs.is_empty() {
+                    state.focus = if state.recent_dirs().is_empty() {
                         RunDirFocus::Browse
                     } else {
                         RunDirFocus::Recent
                     };
+                    None
                 }
-                KeyCode::Enter => {
-                    let raw = state.input.clone();
-                    return self.confirm_run_dir(&raw);
+                KeyCode::Enter => Some(DirRequest::Confirm(state.input.clone())),
+                KeyCode::Char(ch) => {
+                    state.input.push(ch);
+                    state.edit_input();
+                    None
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.input.push(c);
-                    state.error = None;
-                }
-                _ => {}
+                _ => None,
             },
             RunDirFocus::Recent => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -300,95 +406,72 @@ impl TuiApp {
                     } else {
                         state.recent_idx -= 1;
                     }
+                    None
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if state.recent_idx + 1 >= state.recent_dirs.len() {
+                    if state.recent_idx + 1 >= state.recent_dirs().len() {
                         state.focus = RunDirFocus::Browse;
                     } else {
                         state.recent_idx += 1;
                     }
+                    None
                 }
-                KeyCode::Right | KeyCode::Char('l') => {
-                    if let Some(dir_str) = state.recent_dirs.get(state.recent_idx).cloned() {
-                        if let Ok(valid) = validate_working_dir(&dir_str) {
-                            state.error = None;
-                            state.set_browse_dir(valid, true);
-                            state.focus = RunDirFocus::Browse;
-                        }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
+                    let Some(raw) = state.recent_dirs().get(state.recent_idx).cloned() else {
+                        return;
+                    };
+                    if key.code == KeyCode::Enter {
+                        Some(DirRequest::Confirm(raw))
+                    } else {
+                        state.focus = RunDirFocus::Browse;
+                        Some(DirRequest::Input(raw))
                     }
                 }
-                KeyCode::Enter => {
-                    if let Some(dir_str) = state.recent_dirs.get(state.recent_idx).cloned() {
-                        return self.confirm_run_dir(&dir_str);
-                    }
-                }
-                _ => {}
+                _ => None,
             },
-            RunDirFocus::Browse => {
-                let total = state.total_browse_rows();
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if state.browse_idx == 0 {
-                            state.focus = if state.recent_dirs.is_empty() {
-                                RunDirFocus::Input
-                            } else {
-                                RunDirFocus::Recent
-                            };
-                        } else {
-                            state.browse_idx -= 1;
-                        }
+            RunDirFocus::Browse => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if state.browse_idx == 0 {
+                        state.focus = focus_above_browse;
+                    } else {
+                        state.browse_idx -= 1;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if state.browse_idx + 1 < total {
-                            state.browse_idx += 1;
-                        }
-                    }
-                    KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => {
-                        state.error = None;
-                        state.go_parent_or_drives();
-                    }
-                    KeyCode::Right | KeyCode::Char('l') => {
-                        if state.showing_drives {
-                            if let Some(drv) = state.browse_entries.get(state.browse_idx).cloned() {
-                                state.error = None;
-                                state.set_browse_dir(drv, true);
-                            }
-                        } else if state.browse_idx == 1 {
-                            state.error = None;
-                            state.go_parent_or_drives();
-                        } else if state.browse_idx >= 2 {
-                            if let Some(sub) =
-                                state.browse_entries.get(state.browse_idx - 2).cloned()
-                            {
-                                state.error = None;
-                                state.set_browse_dir(sub, true);
-                            }
-                        }
-                    }
-                    KeyCode::Enter => {
-                        if state.showing_drives {
-                            if let Some(drv) = state.browse_entries.get(state.browse_idx).cloned() {
-                                state.error = None;
-                                state.set_browse_dir(drv, true);
-                            }
-                        } else if state.browse_idx == 0 {
-                            let dir_str = clean_path_display(&state.browse_dir);
-                            return self.confirm_run_dir(&dir_str);
-                        } else if state.browse_idx == 1 {
-                            state.error = None;
-                            state.go_parent_or_drives();
-                        } else if let Some(sub) =
-                            state.browse_entries.get(state.browse_idx - 2).cloned()
-                        {
-                            state.error = None;
-                            state.set_browse_dir(sub, true);
-                        }
-                    }
-                    _ => {}
+                    None
                 }
-            }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if state.browse_idx + 1 < state.total_browse_rows() {
+                        state.browse_idx += 1;
+                    }
+                    None
+                }
+                KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') if !state.loading => {
+                    state.parent_request()
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter if !state.loading => {
+                    let row = state.browse_idx;
+                    if state.showing_drives {
+                        state.browse_entries.get(row).cloned().map(DirRequest::Path)
+                    } else if row == 0
+                        && key.code == KeyCode::Enter
+                        && state.total_browse_rows() > 0
+                    {
+                        Some(DirRequest::Confirm(clean_path_display(&state.browse_dir)))
+                    } else if row == 1 {
+                        state.parent_request()
+                    } else {
+                        row.checked_sub(2)
+                            .and_then(|index| state.browse_entries.get(index))
+                            .cloned()
+                            .map(DirRequest::Path)
+                    }
+                }
+                _ => None,
+            },
+        };
+        if let Some(request) = request {
+            let sync_input = matches!(request, DirRequest::Path(_) | DirRequest::Input(_));
+            self.spawn_dir_load(request, sync_input);
         }
-        None
     }
 }
 
@@ -434,7 +517,8 @@ pub(super) fn render_run_dir_modal(
     ]));
 
     // 最近使用列表（若有，展示最多 4 行并带窗口滚动）
-    if !state.recent_dirs.is_empty() {
+    let recent_dirs = state.recent_dirs();
+    if !recent_dirs.is_empty() {
         let recent_focused = state.focus == RunDirFocus::Recent;
         let hdr_style = if recent_focused {
             Style::default()
@@ -448,12 +532,12 @@ pub(super) fn render_run_dir_modal(
             hdr_style,
         )));
 
-        let max_recent = 4usize.min(state.recent_dirs.len());
+        let max_recent = 4usize.min(recent_dirs.len());
         let start = state
             .recent_idx
             .saturating_sub(max_recent.saturating_sub(1))
-            .min(state.recent_dirs.len().saturating_sub(max_recent));
-        for (offset, item) in state.recent_dirs[start..start + max_recent].iter().enumerate() {
+            .min(recent_dirs.len().saturating_sub(max_recent));
+        for (offset, item) in recent_dirs[start..start + max_recent].iter().enumerate() {
             let idx = start + offset;
             let selected = recent_focused && idx == state.recent_idx;
             let prefix = if selected { "  ▶ " } else { "    " };
@@ -478,10 +562,17 @@ pub(super) fn render_run_dir_modal(
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    let browse_title = if state.showing_drives {
+    let browse_title = if state.loading {
+        lang.modal_run_dir_loading().to_owned()
+    } else if state.showing_drives {
         lang.modal_run_dir_drives_label().to_string()
     } else {
         lang.modal_run_dir_browse_label(&clean_path_display(&state.browse_dir))
+    };
+    let browse_title = if state.truncated && !state.loading {
+        format!("{browse_title} {}", lang.modal_run_dir_truncated())
+    } else {
+        browse_title
     };
     lines.push(Line::from(Span::styled(
         format!("  {browse_title}"),
@@ -565,82 +656,145 @@ pub(super) fn render_run_dir_modal(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use tempfile::tempdir;
-
     use super::*;
+    use crate::models::Region;
+    use crate::tui::tests::{account, test_app};
 
-    fn dummy_account() -> AccountRecord {
-        AccountRecord {
-            name: "acc".to_string(),
-            key: "pt-key-000000000000".to_string(),
-            region: crate::models::Region::Global,
-            detected_region: None,
-            base_url: None,
-            note: None,
-            added_at: Utc::now(),
-            cached_profile: None,
-            cached_quota: None,
-            last_checked_at: None,
+    fn modal(app: &TuiApp) -> &RunDirModalState {
+        let Modal::RunDir(state) = &app.modal else {
+            panic!("expected directory modal")
+        };
+        state
+    }
+
+    async fn apply_until(
+        app: &mut TuiApp,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiMessage>,
+        id: u64,
+    ) {
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let TuiMessage::DirLoaded {
+                request_id,
+                recent,
+                result,
+            } = message
+            else {
+                panic!("expected directory load");
+            };
+            assert!(app.apply_dir_load(request_id, recent, result).is_none());
+            if request_id == id {
+                break;
+            }
         }
     }
 
-    fn state_with_input(input: &str) -> RunDirModalState {
-        RunDirModalState {
-            account: dummy_account(),
-            cli_bin: "qodercli".to_string(),
-            input: input.to_string(),
-            focus: RunDirFocus::Input,
-            recent_dirs: Vec::new(),
-            recent_idx: 0,
-            browse_dir: PathBuf::from("."),
-            showing_drives: false,
-            browse_entries: Vec::new(),
-            browse_idx: 0,
-            picking_native: false,
-            error: Some("stale error".to_string()),
+    #[tokio::test]
+    async fn reopened_modal_rejects_old_loads_and_browses_with_immediate_input() {
+        let (mut app, mut rx) = test_app(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("目录");
+        std::fs::create_dir(&child).unwrap();
+        app.config.settings.recent_dirs = vec![
+            clean_path_display(dir.path()),
+            clean_path_display(&dir.path().join("missing")),
+        ];
+
+        app.open_run_dir_modal(account("old", Region::Global));
+        let old_id = app.dir_request_id;
+        assert!(modal(&app).loading);
+        assert!(app.close_active_modal());
+        app.open_run_dir_modal(account("new", Region::Global));
+        let new_id = app.dir_request_id;
+        assert!(new_id > old_id);
+        assert!(app
+            .apply_dir_load(old_id, None, Ok(DirLoad::Confirm(child.clone())))
+            .is_none());
+        assert!(!app.apply_picked_dir(old_id, Ok(Some(child.clone()))));
+
+        app.handle_run_dir_modal_paste(&format!("\"{}\"\r\n", dir.path().display()));
+        let pasted_id = app.dir_request_id;
+        assert_eq!(modal(&app).input, dir.path().to_string_lossy());
+        assert_eq!(modal(&app).total_browse_rows(), 0);
+        assert!(app
+            .apply_dir_load(new_id, None, Err("out of order".into()))
+            .is_none());
+        apply_until(&mut app, &mut rx, pasted_id).await;
+        assert_eq!(modal(&app).account.name, "new");
+        assert_eq!(modal(&app).recent_dirs().len(), 1);
+        assert_eq!(modal(&app).browse_entries.len(), 1);
+        assert!(modal(&app).error.is_none());
+
+        for code in [
+            KeyCode::Tab,
+            KeyCode::Tab,
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Right,
+        ] {
+            app.handle_run_dir_modal_key(KeyEvent::new(code, KeyModifiers::NONE));
         }
-    }
-
-    #[test]
-    fn paste_replaces_existing_input_without_clearing_first() {
-        let mut state = state_with_input("C:\\old\\path");
-        // 无效目录：仅替换输入框内容并清除旧错误，不刷新浏览区
-        let refreshed = state.apply_pasted_path("D:\\does\\not\\exist");
-        assert_eq!(state.input, r"D:\does\not\exist");
-        assert!(state.error.is_none());
-        assert_eq!(state.focus, RunDirFocus::Input);
-        assert!(!refreshed);
-    }
-
-    #[test]
-    fn paste_cleans_newlines_and_quotes_then_refreshes_browse_area() {
-        let dir = tempdir().unwrap();
-        let nested = dir.path().join("child");
-        std::fs::create_dir(&nested).unwrap();
-
-        let mut state = state_with_input("C:\\old\\path");
-        // 模拟 Windows 资源管理器「复制文件地址」：带外层双引号与尾随换行
-        let pasted = format!("\"{}\"\r\n", nested.display());
-        let refreshed = state.apply_pasted_path(&pasted);
-
-        assert!(refreshed, "valid pasted dir should refresh browse area");
-        assert_eq!(state.input, nested.display().to_string());
-        assert!(!state.showing_drives);
-        assert_eq!(state.browse_idx, 0);
-        // 浏览目录已切换到规范化后的粘贴目录（兼容 macOS `/var -> /private/var` 与 Windows 8.3 短路径）
-        let expected_browse = validate_working_dir(&nested.display().to_string()).unwrap();
+        let child_id = app.dir_request_id;
+        assert!(child_id > pasted_id);
         assert_eq!(
-            clean_path_display(&state.browse_dir),
-            clean_path_display(&expected_browse)
+            modal(&app).input,
+            clean_path_display(&modal(&app).browse_dir.join("目录"))
         );
+        assert!(modal(&app).loading);
+        apply_until(&mut app, &mut rx, child_id).await;
+        assert_eq!(modal(&app).browse_dir.file_name().unwrap(), "目录");
+        app.handle_run_dir_modal_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        let parent_id = app.dir_request_id;
+        assert!(parent_id > child_id);
+        apply_until(&mut app, &mut rx, parent_id).await;
+        assert_eq!(modal(&app).browse_entries.len(), 1);
     }
 
-    #[test]
-    fn paste_of_empty_text_only_clears_input() {
-        let mut state = state_with_input("C:\\old");
-        assert!(!state.apply_pasted_path("\r\n"));
-        assert!(state.input.is_empty());
-        assert!(state.error.is_none());
+    #[tokio::test]
+    async fn typing_over_pending_confirmation_disarms_the_result() {
+        let (mut app, mut rx) = test_app(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        app.open_run_dir_modal(account("mock", Region::China));
+        app.handle_run_dir_modal_paste(&clean_path_display(dir.path()));
+        let browse_id = app.dir_request_id;
+        apply_until(&mut app, &mut rx, browse_id).await;
+        app.handle_run_dir_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let confirm_id = app.dir_request_id;
+        assert!(app.accepts_dir_load(confirm_id));
+        app.handle_run_dir_modal_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(!app.accepts_dir_load(confirm_id));
+        assert!(app
+            .apply_dir_load(
+                confirm_id,
+                None,
+                Ok(DirLoad::Confirm(dir.path().to_owned()))
+            )
+            .is_none());
+        assert!(modal(&app).input.ends_with('x'));
+    }
+
+    #[tokio::test]
+    async fn invalid_paste_keeps_the_previous_browser_until_explicit_validation() {
+        let (mut app, mut rx) = test_app(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        app.open_run_dir_modal(account("mock", Region::Global));
+        app.handle_run_dir_modal_paste(&clean_path_display(dir.path()));
+        let browse_id = app.dir_request_id;
+        apply_until(&mut app, &mut rx, browse_id).await;
+        let previous = modal(&app).browse_dir.clone();
+        let missing = clean_path_display(&dir.path().join("missing"));
+        app.handle_run_dir_modal_paste(&missing);
+        let paste_id = app.dir_request_id;
+        assert_eq!(modal(&app).input, missing);
+        apply_until(&mut app, &mut rx, paste_id).await;
+        assert_eq!(modal(&app).browse_dir, previous);
+        assert!(modal(&app).error.is_none());
+        app.handle_run_dir_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let confirm_id = app.dir_request_id;
+        apply_until(&mut app, &mut rx, confirm_id).await;
+        assert!(modal(&app).error.is_some());
     }
 }

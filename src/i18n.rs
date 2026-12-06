@@ -769,6 +769,20 @@ impl Language {
         }
     }
 
+    pub fn modal_run_dir_loading(self) -> &'static str {
+        match self {
+            Language::Zh => "正在读取目录…",
+            Language::En => "Loading directory…",
+        }
+    }
+
+    pub fn modal_run_dir_truncated(self) -> &'static str {
+        match self {
+            Language::Zh => "（仅显示部分目录，可直接输入完整路径）",
+            Language::En => "(Partial list. Enter a full path to open other directories.)",
+        }
+    }
+
     pub fn modal_run_dir_here(self, cli_bin: &str) -> String {
         let bin_name = cli_bin_basename(cli_bin);
         match self {

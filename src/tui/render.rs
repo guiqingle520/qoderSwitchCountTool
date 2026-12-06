@@ -1,11 +1,13 @@
 //! TUI 主界面渲染模块：五段式纵向布局、区域页签、账号表格、详情面板、底栏与确认删除弹窗。
 
+use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
 
 use crate::format::{format_credits, format_expiry, format_extra_buckets, render_bar_plain};
@@ -93,16 +95,16 @@ fn render_header(f: &mut Frame, area: Rect, app: &TuiApp) {
         region_badge.unwrap_or_else(|| lang.local_browser_label(active_region).to_string());
 
     let cli_bin = app.active_cli_bin();
-    let bin_name = Path::new(&cli_bin)
+    let bin_name = Path::new(cli_bin)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(&cli_bin);
+        .unwrap_or(cli_bin);
     let active_prefix = lang.tui_active_label().trim_end_matches(':');
 
     let total_rem: f64 = app
         .active_indices()
-        .into_iter()
-        .filter_map(|idx| app.snapshots.get(idx))
+        .iter()
+        .map(|&idx| &app.snapshots[idx])
         .map(AccountSnapshot::remaining_credits)
         .sum();
 
@@ -223,19 +225,30 @@ fn render_tabs(f: &mut Frame, area: Rect, app: &TuiApp) {
 }
 
 // 渲染当前选中区域页签下的账号列表表格：按状态图标、进度条色彩阈值和七列宽度约束排版
+fn table_window(count: usize, height: usize, state: &TableState) -> Range<usize> {
+    if count == 0 || height == 0 {
+        return 0..0;
+    }
+    let mut offset = state.offset().min(count - 1);
+    if let Some(selected) = state.selected().map(|row| row.min(count - 1)) {
+        offset = offset.clamp(selected.saturating_add(1).saturating_sub(height), selected);
+    }
+    offset..(offset + height).min(count)
+}
+
 fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
     let lang = app.lang;
     let active_tab = app.active_tab;
     let active_region = active_tab.as_region();
     let cli_bin = app.active_cli_bin();
-    let indices = app.tab_indices(active_tab);
+    let count = app.tab_count(active_tab);
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(lang.tui_accounts_title(active_region, indices.len(), &cli_bin))
+        .title(lang.tui_accounts_title(active_region, count, cli_bin))
         .border_style(Style::default().fg(active_tab.accent_color()));
 
-    if indices.is_empty() {
+    if count == 0 {
         let msg = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
@@ -249,19 +262,23 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
         return;
     }
 
-    let header = Row::new(
-        lang.table_headers()
-            .into_iter()
-            .map(Cell::new)
-            .collect::<Vec<_>>(),
-    )
-    .style(
+    let header = Row::new(lang.table_headers().map(Cell::new)).style(
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
     );
 
-    let rows: Vec<Row> = indices
+    let height = usize::from(block.inner(area).height.saturating_sub(1)); // table header
+    let state = app.table_state_for_mut(active_tab);
+    let window = table_window(count, height, state);
+    let selected = state
+        .selected()
+        .and_then(|row| window.contains(&row).then(|| row - window.start));
+    if !window.is_empty() {
+        *state.offset_mut() = window.start;
+    }
+    let mut local_state = TableState::default().with_selected(selected);
+    let rows = app.tab_indices(active_tab)[window]
         .iter()
         .map(|&idx| &app.snapshots[idx])
         .map(|snap| {
@@ -293,8 +310,8 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
                 .account
                 .cached_profile
                 .as_ref()
-                .and_then(|p| p.email.clone().or_else(|| p.username.clone()))
-                .unwrap_or_else(|| mask_key(&snap.account.key));
+                .and_then(|p| p.email.as_deref().or(p.username.as_deref()))
+                .map_or_else(|| Cow::Owned(mask_key(&snap.account.key)), Cow::Borrowed);
 
             let (plan_text, plan_color, extra_text, exp_text) = match &snap.state {
                 FetchState::Err(err) => {
@@ -302,8 +319,8 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
                     (
                         format!("ERR: {short}"),
                         Color::Red,
-                        "-".to_string(),
-                        "-".to_string(),
+                        Cow::Borrowed("-"),
+                        Cow::Borrowed("-"),
                     )
                 }
                 _ => {
@@ -337,30 +354,34 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
                         (
                             pt,
                             pc,
-                            format_extra_buckets(q.addon.as_ref(), q.org.as_ref(), lang),
-                            format_expiry(q.expires_at, lang),
+                            Cow::Owned(format_extra_buckets(
+                                q.addon.as_ref(),
+                                q.org.as_ref(),
+                                lang,
+                            )),
+                            Cow::Owned(format_expiry(q.expires_at, lang)),
                         )
                     } else if snap.state == FetchState::Loading {
                         (
                             lang.fetching().to_string(),
                             Color::Cyan,
-                            "-".to_string(),
-                            "-".to_string(),
+                            Cow::Borrowed("-"),
+                            Cow::Borrowed("-"),
                         )
                     } else {
                         (
                             lang.not_fetched().to_string(),
                             Color::DarkGray,
-                            "-".to_string(),
-                            "-".to_string(),
+                            Cow::Borrowed("-"),
+                            Cow::Borrowed("-"),
                         )
                     }
                 }
             };
 
-            Row::new(vec![
+            Row::new([
                 Cell::new(st).style(Style::default().fg(st_color).add_modifier(Modifier::BOLD)),
-                Cell::new(snap.account.name.clone()).style(if active_eff {
+                Cell::new(snap.account.name.as_str()).style(if active_eff {
                     Style::default()
                         .fg(Color::Green)
                         .add_modifier(Modifier::BOLD)
@@ -373,8 +394,7 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
                 Cell::new(extra_text),
                 Cell::new(exp_text),
             ])
-        })
-        .collect();
+        });
 
     let widths = [
         Constraint::Length(4),
@@ -397,8 +417,7 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
         )
         .highlight_symbol("▶ ");
 
-    let table_state = app.table_state_for_mut(active_tab);
-    f.render_stateful_widget(table, area, table_state);
+    f.render_stateful_widget(table, area, &mut local_state);
 }
 
 // 渲染底部选中账号详情面板（身份、套餐明细、附加额度桶、端点及错误详情）
@@ -552,7 +571,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
     f.render_widget(Paragraph::new(toast_line), chunks[0]);
 
     let keys_line = Line::from(Span::styled(
-        lang.tui_hotkeys(&app.active_cli_bin()),
+        app.hotkeys.as_str(),
         Style::default().fg(Color::Cyan),
     ));
     f.render_widget(Paragraph::new(keys_line), chunks[1]);
@@ -624,6 +643,20 @@ fn render_delete_modal(f: &mut Frame, area: Rect, name: &str, lang: Language) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_window_keeps_absolute_selection_visible_and_preserves_offset() {
+        let mut state = TableState::new().with_offset(5).with_selected(Some(7));
+        assert_eq!(table_window(40, 8, &state), 5..13);
+        state.select(Some(15));
+        assert_eq!(table_window(40, 8, &state), 8..16);
+        state.select(Some(3));
+        assert_eq!(table_window(40, 8, &state), 3..11);
+        state.select(Some(39));
+        assert_eq!(table_window(40, 8, &state), 32..40);
+        assert_eq!(table_window(40, 0, &state), 0..0);
+        assert_eq!(table_window(4, 8, &state), 3..4);
+    }
 
     #[test]
     fn display_width_counts_cjk_as_double_width() {
