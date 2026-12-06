@@ -4,7 +4,7 @@
 //! `qsw ls` 彩色终端表格渲染以及脱敏 JSON 输出。
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{modifiers::UTF8_ROUND_CORNERS, Cell, Color, ContentArrangement, Table};
 use owo_colors::OwoColorize;
@@ -69,7 +69,7 @@ pub fn format_expiry(dt: Option<DateTime<Utc>>, lang: Language) -> String {
     let Some(exp) = dt else {
         return "-".to_string();
     };
-    let date_str = exp.format("%Y-%m-%d").to_string();
+    let date_str = exp.with_timezone(&Local).format("%Y-%m-%d").to_string();
     let diff = exp.signed_duration_since(Utc::now());
     let days = diff.num_days();
     if diff.num_seconds() < 0 {
