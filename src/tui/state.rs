@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use ratatui::style::Color;
 use ratatui::widgets::TableState;
 use tokio::sync::{mpsc, Semaphore};
@@ -539,9 +539,9 @@ impl TuiApp {
             }
         }
 
-        // 所有并发请求均已返回时记录刷新时间。
+        // 所有并发请求均已返回时记录刷新时间（本地时区）。
         if self.in_flight == 0 {
-            self.last_refresh = Some(now.format("%H:%M:%S").to_string());
+            self.last_refresh = Some(now.with_timezone(&Local).format("%H:%M:%S").to_string());
         }
     }
 

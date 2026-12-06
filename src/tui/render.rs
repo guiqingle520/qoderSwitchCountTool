@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
+use chrono::Local;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -521,7 +522,7 @@ fn render_details(f: &mut Frame, area: Rect, app: &TuiApp) {
     let note_str = acc.note.as_deref().unwrap_or("-");
     let checked_str = acc
         .last_checked_at
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_else(|| lang.detail_never().to_string());
 
     lines.push(Line::from(vec![
