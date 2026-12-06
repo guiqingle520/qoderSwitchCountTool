@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
@@ -223,6 +224,30 @@ impl AccountRecord {
     }
 }
 
+// 最多持久化保存的最近使用工作目录条数
+const MAX_RECENT_DIRS: usize = 8;
+
+// 清理路径字符串中的 Windows `\\?\` 扩展路径前缀，便于界面展示与持久化
+pub(crate) fn clean_path_display(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+// 比较两个路径字符串是否等价（Windows 下大小写不敏感）
+fn paths_equal_str(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 /// 随账号列表一并持久化的工具级全局设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -238,6 +263,9 @@ pub struct AppSettings {
     /// 界面默认显示语言。
     #[serde(default)]
     pub language: Language,
+    /// 最近通过 `qsw` 启动 `qodercli` 的工作目录列表（按最近使用倒序，最多 8 条）。
+    #[serde(default)]
+    pub recent_dirs: Vec<String>,
 }
 
 // 默认 CLI 可执行文件名称
@@ -257,7 +285,23 @@ impl Default for AppSettings {
             cn_cli_bin: None,
             timeout_secs: default_timeout_secs(),
             language: Language::default(),
+            recent_dirs: Vec::new(),
         }
+    }
+}
+
+impl AppSettings {
+    /// 记录最近使用的工作目录：去重并置顶，最多保留 8 条历史记录。
+    pub fn record_recent_dir(&mut self, dir: &Path) {
+        let cleaned = clean_path_display(dir);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_dirs
+            .retain(|existing| !paths_equal_str(existing, trimmed));
+        self.recent_dirs.insert(0, trimmed.to_string());
+        self.recent_dirs.truncate(MAX_RECENT_DIRS);
     }
 }
 
@@ -545,5 +589,36 @@ mod tests {
         ];
         let best = pick_best_account(&snaps).expect("should pick alpha");
         assert_eq!(best.account.name, "alpha");
+    }
+
+    #[test]
+    fn recent_dirs_dedups_moves_to_front_and_truncates() {
+        let mut settings = AppSettings::default();
+        for i in 1..=10 {
+            settings.record_recent_dir(Path::new(&format!("/tmp/proj-{i}")));
+        }
+        assert_eq!(settings.recent_dirs.len(), MAX_RECENT_DIRS);
+        assert_eq!(settings.recent_dirs[0], "/tmp/proj-10");
+        assert_eq!(settings.recent_dirs[7], "/tmp/proj-3");
+
+        // 再次记录已有目录时应置顶且不增加总条数
+        settings.record_recent_dir(Path::new("/tmp/proj-5"));
+        assert_eq!(settings.recent_dirs.len(), MAX_RECENT_DIRS);
+        assert_eq!(settings.recent_dirs[0], "/tmp/proj-5");
+        assert_eq!(
+            settings
+                .recent_dirs
+                .iter()
+                .filter(|d| d.as_str() == "/tmp/proj-5")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn settings_without_recent_dirs_deserialize_empty() {
+        let legacy = r#"{"cli_bin":"qodercli","timeout_secs":15}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.recent_dirs.is_empty());
     }
 }

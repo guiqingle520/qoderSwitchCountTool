@@ -170,6 +170,14 @@ pub enum Commands {
         #[arg(long)]
         browser: bool,
 
+        /// Working directory to launch qodercli in
+        #[arg(short = 'd', long, alias = "cwd")]
+        dir: Option<PathBuf>,
+
+        /// Open the system folder picker dialog to choose the working directory
+        #[arg(long)]
+        pick: bool,
+
         /// Extra arguments passed directly to qodercli after `--`
         #[arg(last = true)]
         args: Vec<String>,

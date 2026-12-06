@@ -95,7 +95,7 @@ qsw run --best -- -p "hello"
 | `qsw use [NAME]` | `switch` | `--best` | 切换 Windows User 级 PAT 至指定或最多积分账号 |
 | `qsw auto` | — | — | `qsw use --best` 的快捷方式 |
 | `qsw clear` | `logout` | — | 清除 User 级 PAT，恢复 `~/.qoder` 浏览器登录 |
-| `qsw run [NAME]` | — | `--best`、`--browser`、`-- <ARGS>...` | 不改全局环境，按指定账号或浏览器模式单次运行 `qodercli` |
+| `qsw run [NAME]` | — | `--best`、`--browser`、`-d/--dir <DIR>`、`--pick`、`-- <ARGS>...` | 不改全局环境，在指定目录按账号或浏览器模式单次运行 `qodercli` |
 | `qsw env [NAME]` | — | `--clear`、`--shell <powershell\|cmd\|bash>` | 输出在当前 Shell 设置或清除 PAT 的语句 |
 | `qsw init <SHELL>` | — | `--install`、`--profile-path <PATH>` | 输出 Shell 包装脚本或安装到 PowerShell Profile |
 | `qsw status` | `current` | `--verify-cli`、`--json` | 查看当前生效认证源与环境变量同步状态 |
@@ -149,7 +149,7 @@ eval "$(qsw env --clear --shell bash)"
 | --- | --- |
 | `↑` / `↓` 或 `k` / `j` | 上下移动选中的账号 |
 | `Enter` | 切换全局 User 级 PAT 至选中账号 |
-| `x` | 退出面板并使用选中账号启动 `qodercli` |
+| `x` | 弹出工作目录选择框（支持输入路径、最近目录、目录浏览与 `Ctrl+O` 系统文件夹选择器），确认后以选中账号启动 `qodercli` |
 | `b` | 自动切换至剩余积分最多的健康账号 |
 | `r` | 并发刷新所有账号积分 |
 | `a` | 新增账号（`Tab` 切字段，`←`/`→`/`空格` 切区域，`Enter` 保存） |

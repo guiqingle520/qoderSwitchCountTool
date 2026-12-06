@@ -36,7 +36,10 @@ use crate::models::{
     pick_best_account, sort_snapshots, AccountRecord, AccountSnapshot, AppConfig, FetchState,
     Region, SortBy,
 };
-use crate::runner::{locate_cli_binary, query_qodercli_status, resolve_cli_bin, run_qodercli};
+use crate::runner::{
+    default_launch_dir, locate_cli_binary, pick_directory_native, query_qodercli_status,
+    resolve_cli_bin, run_qodercli, validate_working_dir,
+};
 use crate::store::{
     add_account, config_path, find_account, find_account_mut, find_by_key, load_config, mask_key,
     next_default_name, parse_import_content, remove_account, rename_account, save_config,
@@ -76,12 +79,37 @@ async fn run() -> Result<()> {
             let action = run_tui(cfg.clone(), client, lang).await?;
             match action {
                 TuiExitAction::Quit => {}
-                // 若用户在 TUI 中按下 `x`，会在完全释放终端后再在此处启动目标账号对应的 qodercli
-                TuiExitAction::RunAccount(acc) => {
-                    // 重新加载一次配置，确保感知到 TUI 运行期间修改的设置或区域信息
-                    let latest_cfg = load_config().unwrap_or(cfg);
-                    let cli_bin = resolve_cli_bin(&latest_cfg.settings, acc.effective_region());
-                    let code = run_qodercli(&cli_bin, Some(&acc.key), &[])?;
+                // 若用户在 TUI 中按下 `x` 并确认启动目录，则在完全释放终端后于目标目录下启动对应账号的 qodercli
+                TuiExitAction::RunAccount {
+                    account,
+                    working_dir,
+                } => {
+                    // 重新加载一次配置，确保感知到 TUI 运行期间修改的设置与最近目录历史
+                    let mut latest_cfg = load_config().unwrap_or(cfg);
+                    latest_cfg.settings.record_recent_dir(&working_dir);
+                    let _ = save_config(&latest_cfg);
+                    let cli_bin =
+                        resolve_cli_bin(&latest_cfg.settings, account.effective_region());
+                    match lang {
+                        Language::Zh => println!(
+                            "正在目录 {} 中以账号 '{}' 启动 {}...",
+                            working_dir.display(),
+                            account.name,
+                            cli_bin
+                        ),
+                        Language::En => println!(
+                            "Launching {} with account '{}' in {}...",
+                            cli_bin,
+                            account.name,
+                            working_dir.display()
+                        ),
+                    }
+                    let code = run_qodercli(
+                        &cli_bin,
+                        Some(&account.key),
+                        Some(&working_dir),
+                        &[],
+                    )?;
                     if code != 0 {
                         std::process::exit(code);
                     }
@@ -164,9 +192,11 @@ async fn run() -> Result<()> {
             name,
             best,
             browser,
+            dir,
+            pick,
             args,
         } => {
-            handle_run(&mut cfg, &client, name, best, browser, args).await?;
+            handle_run(&mut cfg, &client, name, best, browser, dir, pick, args, lang).await?;
         }
         Commands::Env { name, clear, shell } => {
             handle_env(&cfg, name, clear, shell)?;
@@ -612,19 +642,50 @@ async fn handle_use(
     Ok(())
 }
 
-// 处理 `qsw run`：不改动全局环境变量，按需选定账号或浏览器模式单次启动 `qodercli` 并透传退出码
+// 处理 `qsw run`：不改动全局环境变量，按需选定账号或浏览器模式以及工作目录单次启动 `qodercli` 并透传退出码
+#[allow(clippy::too_many_arguments)]
 async fn handle_run(
     cfg: &mut AppConfig,
     client: &QoderClient,
     name: Option<String>,
     best: bool,
     browser: bool,
+    dir: Option<PathBuf>,
+    pick: bool,
     args: Vec<String>,
+    lang: Language,
 ) -> Result<()> {
+    let working_dir = if pick {
+        let initial = default_launch_dir(&cfg.settings);
+        let Some(picked) = pick_directory_native(Some(&initial), lang.picker_prompt())? else {
+            match lang {
+                Language::Zh => println!("已取消目录选择，未启动 qodercli。"),
+                Language::En => println!("Folder selection cancelled; qodercli not launched."),
+            }
+            return Ok(());
+        };
+        Some(validate_working_dir(&picked.to_string_lossy())?)
+    } else if let Some(d) = dir {
+        Some(validate_working_dir(&d.to_string_lossy())?)
+    } else {
+        None
+    };
+
+    if let Some(ref wd) = working_dir {
+        cfg.settings.record_recent_dir(wd);
+        let _ = save_config(cfg);
+    }
+
     if browser {
         // `--browser` 模式下传入 `None`，在子进程中清除 PAT 以使用本地浏览器登录态
         let cli_bin = resolve_cli_bin(&cfg.settings, Region::Auto);
-        let code = run_qodercli(&cli_bin, None, &args)?;
+        if let Some(ref wd) = working_dir {
+            match lang {
+                Language::Zh => println!("正在目录 {} 中以本地浏览器登录启动 {}...", wd.display(), cli_bin),
+                Language::En => println!("Launching {} with local browser auth in {}...", cli_bin, wd.display()),
+            }
+        }
+        let code = run_qodercli(&cli_bin, None, working_dir.as_deref(), &args)?;
         if code != 0 {
             std::process::exit(code);
         }
@@ -639,22 +700,43 @@ async fn handle_run(
         let winner = pick_best_account(&snapshots)
             .context("No healthy non-exceeded account with remaining credits found")?;
         let bin = resolve_cli_bin(&cfg.settings, winner.account.effective_region());
-        println!(
-            "Launching {bin} with best account '{}' ({} credits remaining)...",
-            winner.account.name,
-            format_credits(winner.remaining_credits())
-        );
+        match (lang, working_dir.as_ref()) {
+            (Language::Zh, Some(wd)) => println!(
+                "正在目录 {} 中以剩余积分最多账号 '{}'（{} 积分）启动 {}...",
+                wd.display(),
+                winner.account.name,
+                format_credits(winner.remaining_credits()),
+                bin
+            ),
+            (Language::En, Some(wd)) => println!(
+                "Launching {bin} with best account '{}' ({} credits remaining) in {}...",
+                winner.account.name,
+                format_credits(winner.remaining_credits()),
+                wd.display()
+            ),
+            (_, None) => println!(
+                "Launching {bin} with best account '{}' ({} credits remaining)...",
+                winner.account.name,
+                format_credits(winner.remaining_credits())
+            ),
+        }
         (bin, winner.account.key.clone())
     } else if let Some(n) = name {
         let acc = find_account(cfg, &n)
             .with_context(|| format!("Account '{n}' not found"))?;
         let bin = resolve_cli_bin(&cfg.settings, acc.effective_region());
+        if let Some(ref wd) = working_dir {
+            match lang {
+                Language::Zh => println!("正在目录 {} 中以账号 '{}' 启动 {}...", wd.display(), acc.name, bin),
+                Language::En => println!("Launching {bin} with account '{}' in {}...", acc.name, wd.display()),
+            }
+        }
         (bin, acc.key.clone())
     } else {
         bail!("Specify an account name, `--best`, or `--browser`.");
     };
 
-    let code = run_qodercli(&cli_bin, Some(&key), &args)?;
+    let code = run_qodercli(&cli_bin, Some(&key), working_dir.as_deref(), &args)?;
     if code != 0 {
         std::process::exit(code);
     }
