@@ -3,7 +3,6 @@
 //! 负责 PAT 换取短时 Job Token、并发查询额度与用户信息、`Auto` 区域自动探测、
 //! 兼容多版本服务端载荷的容错解析，以及 `qsw doctor --raw` 诊断输出脱敏。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -195,19 +194,23 @@ impl QoderClient {
     /// 使用 [`Semaphore`] 将同时在途的账号请求数限制在 [`MAX_CONCURRENT_ACCOUNT_FETCHES`]，
     /// 避免账号较多时一次性打满连接导致服务端限流或本机端口耗尽。
     pub async fn fetch_all_accounts(&self, accounts: &[AccountRecord]) -> Vec<AccountFetchResult> {
-        let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_ACCOUNT_FETCHES));
-        let futs = accounts.iter().map(|acc| {
-            let limiter = Arc::clone(&limiter);
-            async move {
-                // 信号量仅在请求生命周期内持有，任务结束即归还配额
-                let _permit = limiter
-                    .acquire_owned()
-                    .await
-                    .expect("account fetch semaphore is never closed");
-                self.fetch_account(acc).await
-            }
-        });
+        let limiter = Semaphore::new(MAX_CONCURRENT_ACCOUNT_FETCHES);
+        let futs = accounts
+            .iter()
+            .map(|acc| self.fetch_account_limited(acc, &limiter));
         join_all(futs).await
+    }
+
+    pub async fn fetch_account_limited(
+        &self,
+        account: &AccountRecord,
+        limiter: &Semaphore,
+    ) -> AccountFetchResult {
+        let _permit = limiter
+            .acquire()
+            .await
+            .expect("account fetch semaphore is never closed");
+        self.fetch_account(account).await
     }
 
     // 向单个指定端点依次完成认证换票（或直连 Bearer 回退）并并发获取额度与用户信息
@@ -785,6 +788,7 @@ mod tests {
     /// 复刻 `fetch_all_accounts` 的信号量门控逻辑，验证在途任务数从不超过上限且返回顺序保持不变。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn semaphore_gates_in_flight_tasks_and_preserves_order() {
+        use std::sync::Arc;
         use futures::future::join_all;
 
         let total = 24usize;

@@ -18,6 +18,23 @@ use crate::models::{clean_path_display, AppSettings, Region};
 // 国内版 Qoder CLI 默认可执行命令名
 const DEFAULT_CN_CLI_BIN: &str = "qoderclicn";
 
+fn configured_cn_cli_bin(settings: &AppSettings) -> Option<&str> {
+    settings
+        .cn_cli_bin
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// CLI 配置值或默认命令名，不访问磁盘。
+pub fn configured_cli_bin(settings: &AppSettings, region: Region) -> &str {
+    if region == Region::China {
+        configured_cn_cli_bin(settings).unwrap_or(DEFAULT_CN_CLI_BIN)
+    } else {
+        &settings.cli_bin
+    }
+}
+
 // 检查标准安装目录 `~/.qoder/bin/qodercli` 或 `~/.qoder-cn/bin/qoderclicn` 下的兜底可执行文件
 fn default_home_cli_path(dot_dir: &str, bin_name: &str) -> Option<PathBuf> {
     let home = dirs::home_dir()?;
@@ -35,17 +52,10 @@ fn default_home_cli_path(dot_dir: &str, bin_name: &str) -> Option<PathBuf> {
 /// - 国内版（`Region::China`）：优先使用配置 `cn_cli_bin`，其次使用 `qoderclicn`（支持 PATH 与 `~/.qoder-cn` 兜底路径）；
 /// - 国际版 / 自动（`Global` / `Auto`）：使用 `cli_bin`（默认 `qodercli`，支持 PATH 与 `~/.qoder` 兜底路径）。
 pub fn resolve_cli_bin(settings: &AppSettings, region: Region) -> String {
+    let configured = configured_cli_bin(settings, region);
     if region == Region::China {
-        if let Some(cn_bin) = settings
-            .cn_cli_bin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return cn_bin.to_string();
-        }
-        if locate_cli_binary(DEFAULT_CN_CLI_BIN).is_some() {
-            return DEFAULT_CN_CLI_BIN.to_string();
+        if configured_cn_cli_bin(settings).is_some() || locate_cli_binary(configured).is_some() {
+            return configured.to_string();
         }
         if let Some(fallback) = default_home_cli_path(".qoder-cn", DEFAULT_CN_CLI_BIN) {
             return clean_path_display(&fallback);
@@ -388,44 +398,54 @@ pub fn default_launch_dir(settings: &AppSettings) -> PathBuf {
 }
 
 /// 列出指定目录下的直接子目录（普通目录优先于 `.` 开头的隐藏目录，组内按名称大小写不敏感升序）。
-pub fn list_subdirectories(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut dirs_list: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-
-    dirs_list.sort_by(|a, b| {
-        let a_name = a
+pub fn list_subdirectories(dir: &Path) -> Result<(Vec<PathBuf>, bool)> {
+    // 也限制扫描的文件数，避免只有文件的大目录长期占用阻塞线程。
+    const MAX_ENTRIES_SCANNED: usize = 16_384;
+    const MAX_DIRECTORIES: usize = 2_048;
+    let mut directories = Vec::new();
+    let mut truncated = false;
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("Failed to list directories in {}", dir.display()))?;
+    for (index, item) in entries.enumerate() {
+        if index == MAX_ENTRIES_SCANNED || directories.len() == MAX_DIRECTORIES {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = item else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()) {
+            directories.push(entry.path());
+        }
+    }
+    directories.sort_by_cached_key(|path| {
+        let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let b_name = b
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let a_dot = a_name.starts_with('.');
-        let b_dot = b_name.starts_with('.');
-        a_dot
-            .cmp(&b_dot)
-            .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
+        (name.starts_with('.'), name.to_lowercase())
     });
-    dirs_list
+    Ok((directories, truncated))
 }
 
-/// 返回 Windows 下所有可用的磁盘根目录（非 Windows 平台返回根目录 `/`）。
-pub fn list_windows_drives() -> Vec<PathBuf> {
-    if cfg!(windows) {
-        (b'A'..=b'Z')
-            .map(|letter| PathBuf::from(format!("{}:\\", letter as char)))
-            .filter(|p| p.exists())
-            .collect()
-    } else {
-        vec![PathBuf::from("/")]
+#[cfg(any(windows, test))]
+fn drives_from_mask(mask: u32) -> Vec<PathBuf> {
+    (0..26)
+        .filter(|&index| mask & (1 << index) != 0)
+        .map(|index| PathBuf::from(format!("{}:\\", (b'A' + index) as char)))
+        .collect()
+}
+
+/// 返回 Windows 系统报告的逻辑盘符，无需探测各盘根目录。
+#[cfg(windows)]
+pub fn list_windows_drives() -> Result<Vec<PathBuf>> {
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return Err(std::io::Error::last_os_error()).context("Failed to list logical drives");
     }
+    Ok(drives_from_mask(mask))
 }
 
 /// 调起系统原生文件夹选择对话框并返回选中路径（用户取消时返回 `Ok(None)`）。
@@ -586,11 +606,56 @@ mod tests {
         fs::create_dir(dir.path().join(".git")).unwrap();
         fs::write(dir.path().join("file.rs"), b"// file").unwrap();
 
-        let names: Vec<String> = list_subdirectories(dir.path())
+        let (paths, truncated) = list_subdirectories(dir.path()).unwrap();
+        assert!(!truncated);
+        let names: Vec<String> = paths
             .into_iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
         assert_eq!(names, vec!["Alpha", "zeta", ".git"]);
+    }
+
+    #[test]
+    fn list_subdirectories_stops_at_display_limit() {
+        let dir = tempdir().unwrap();
+        for index in 0..2_050 {
+            fs::create_dir(dir.path().join(index.to_string())).unwrap();
+        }
+        let (paths, truncated) = list_subdirectories(dir.path()).unwrap();
+        assert_eq!(paths.len(), 2_048);
+        assert!(truncated);
+        assert!(list_subdirectories(&dir.path().join("missing")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_subdirectories_follows_directory_symlinks_only() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        let file = dir.path().join("file");
+        fs::create_dir(&target).unwrap();
+        fs::write(&file, b"").unwrap();
+        let dir_link = dir.path().join("dir-link");
+        symlink(target, &dir_link).unwrap();
+        symlink(file, dir.path().join("file-link")).unwrap();
+        symlink("missing", dir.path().join("broken-link")).unwrap();
+        let (paths, _) = list_subdirectories(dir.path()).unwrap();
+        assert_eq!(paths, [dir_link, dir.path().join("target")]);
+    }
+
+    #[test]
+    fn logical_drive_mask_uses_only_a_through_z() {
+        assert!(drives_from_mask(0).is_empty());
+        assert_eq!(
+            drives_from_mask((1 << 0) | (1 << 2) | (1 << 25) | (1 << 26) | (1 << 31)),
+            [
+                PathBuf::from(r"A:\"),
+                PathBuf::from(r"C:\"),
+                PathBuf::from(r"Z:\")
+            ],
+        );
+        assert_eq!(drives_from_mask(u32::MAX).len(), 26);
     }
 
     #[test]

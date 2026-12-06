@@ -94,6 +94,7 @@ pub enum RegionScope {
 
 impl RegionScope {
     /// 返回该范围覆盖的具体区域列表（`All` 同时包含国际版与国内版）。
+    #[cfg(any(windows, test))]
     pub fn regions(self) -> &'static [Region] {
         match self {
             RegionScope::All => &[Region::Global, Region::China],
@@ -480,6 +481,8 @@ impl EnvTokenSet {
 #[derive(Debug, Clone)]
 pub struct AccountSnapshot {
     pub account: AccountRecord,
+    // Alias changes produce a new snapshot. Keep Unicode lowercasing out of the comparator.
+    sort_name: String,
     pub state: FetchState,
     pub is_active_process: bool,
     pub is_active_user: bool,
@@ -496,6 +499,7 @@ impl AccountSnapshot {
         let is_active_process = process_tokens.matches_region_key(eff, &account.key);
         let is_active_user = user_tokens.matches_region_key(eff, &account.key);
         Self {
+            sort_name: account.name.to_lowercase(),
             account,
             state: FetchState::Idle,
             is_active_process,
@@ -578,13 +582,9 @@ pub fn sort_snapshots(snapshots: &mut [AccountSnapshot], sort_by: SortBy) {
                         .partial_cmp(&a.remaining_credits())
                         .unwrap_or(Ordering::Equal)
                 })
-                .then_with(|| a.account.name.to_lowercase().cmp(&b.account.name.to_lowercase()))
+                .then_with(|| a.sort_name.cmp(&b.sort_name))
         }
-        SortBy::Name => a
-            .account
-            .name
-            .to_lowercase()
-            .cmp(&b.account.name.to_lowercase()),
+        SortBy::Name => a.sort_name.cmp(&b.sort_name),
         SortBy::Usage => {
             // 拉取失败的账号统一排在后面
             let a_err = matches!(a.state, FetchState::Err(_));
@@ -614,7 +614,7 @@ pub fn sort_snapshots(snapshots: &mut [AccountSnapshot], sort_by: SortBy) {
                     .partial_cmp(&a.remaining_credits())
                     .unwrap_or(Ordering::Equal)
             })
-            .then_with(|| a.account.name.to_lowercase().cmp(&b.account.name.to_lowercase())),
+            .then_with(|| a.sort_name.cmp(&b.sort_name)),
     });
 }
 
@@ -641,7 +641,7 @@ pub fn pick_best_account(accounts: &[AccountSnapshot]) -> Option<&AccountSnapsho
                         .unwrap_or(Ordering::Equal)
                 })
                 // 因为 max_by 取最大元素，所以此处反向比较名称，确保同分时选中字母序更靠前的账号
-                .then_with(|| b.account.name.to_lowercase().cmp(&a.account.name.to_lowercase()))
+                .then_with(|| b.sort_name.cmp(&a.sort_name))
         })
 }
 
@@ -680,6 +680,7 @@ mod tests {
         };
 
         AccountSnapshot {
+            sort_name: name.to_lowercase(),
             account: AccountRecord {
                 name: name.to_string(),
                 key: format!("pt-{name}-1234567890"),
@@ -699,6 +700,21 @@ mod tests {
             },
             is_active_process: false,
             is_active_user: false,
+        }
+    }
+
+    #[test]
+    fn sort_names_preserves_unicode_lowercasing_and_stable_ties() {
+        let names = ["Zulu", "İ", "i", "ΟΣ", "οσ", "ος", "Alpha", "alpha"];
+        let mut expected = names;
+        expected.sort_by_cached_key(|name| name.to_lowercase());
+        for sort in [SortBy::Name, SortBy::Remaining, SortBy::Region] {
+            let mut snaps = names.map(|name| make_snap(name, 10.0, 0.0, false, false));
+            sort_snapshots(&mut snaps, sort);
+            assert_eq!(
+                snaps.each_ref().map(|snap| snap.account.name.as_str()),
+                expected
+            );
         }
     }
 

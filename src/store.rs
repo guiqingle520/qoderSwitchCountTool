@@ -211,10 +211,12 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> Result<()> {
 const DPAPI_PREFIX: &str = "dpapi:v1:";
 
 // 精简 Base64（标准字母表 + `+/` 填充），避免引入额外编解码依赖
+#[cfg(any(windows, test))]
 const B64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 // 将字节序列编码为标准 Base64 字符串
+#[cfg(any(windows, test))]
 fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -239,6 +241,7 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 // 将标准 Base64 字符串解码回字节序列（忽略空白字符，非法字符报错）
+#[cfg(any(windows, test))]
 fn base64_decode(text: &str) -> Result<Vec<u8>> {
     // 建立字符到 6 位数值的反查表
     fn value_of(c: u8) -> Option<u32> {

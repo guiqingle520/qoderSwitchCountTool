@@ -1,7 +1,7 @@
 //! 基于 `ratatui` 与 `crossterm` 的交互式终端仪表盘模块。
 //!
 //! 采用事件循环 + 异步通道架构：后台并发刷新任务通过 `tokio::sync::mpsc` 回传结果，
-//! 主循环每 80ms 轮询一次以推进加载动画、自动清理过期 Toast 并响应键盘操作、粘贴事件和弹窗输入。
+//! 主循环合并就绪的输入和后台消息，并在状态或动画变化时重绘。
 //!
 //! 模块划分：
 //! - [`state`]：应用运行时状态容器、区域页签与消息定义；
@@ -10,19 +10,22 @@
 //! - [`render`]：主界面五段式布局与各面板渲染；
 //! - [`paste`]：粘贴文本清洗与系统剪贴板读取。
 
+mod frame_trace;
 mod modal_add;
 mod modal_run_dir;
 mod paste;
 mod render;
+mod save;
 mod state;
 
 use std::io::{self, Stdout};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -134,154 +137,540 @@ pub async fn run_tui(
     result
 }
 
-// TUI 主事件循环（由 `run_tui` 包裹以管理 panic hook 的安装与还原）
+// The input thread is the only crossterm event reader. Each wake has its own zero-gap batch.
+fn read_input(tx: mpsc::UnboundedSender<io::Result<Vec<Event>>>) {
+    let read = || {
+        while !tx.is_closed() {
+            if !event::poll(Duration::from_millis(50))? {
+                continue;
+            }
+            if tx.is_closed() {
+                break;
+            }
+            let mut batch = vec![event::read()?];
+            while event::poll(Duration::ZERO)? {
+                batch.push(event::read()?);
+            }
+            if tx.send(Ok(batch)).is_err() {
+                break;
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    if let Err(err) = read() {
+        let _ = tx.send(Err(err));
+    }
+}
+
 async fn run_tui_loop(
     config: AppConfig,
     client: QoderClient,
     lang: Language,
 ) -> Result<TuiExitAction> {
     let mut guard = TerminalGuard::enter()?;
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut messages) = mpsc::unbounded_channel();
     let mut app = TuiApp::new(config, lang, client, tx);
+    let mut trace = frame_trace::FrameTrace::from_env();
+    let (input_tx, mut input) = mpsc::unbounded_channel();
+    let reader = tokio::task::spawn_blocking(move || read_input(input_tx));
 
-    if !app.snapshots.is_empty() {
-        app.refresh_all();
-    } else {
-        app.set_toast(app.lang.toast_no_accounts_add(), false);
+    let result = run_frames(
+        &mut guard.terminal,
+        &mut app,
+        &mut input,
+        &mut messages,
+        trace.as_ref(),
+    )
+    .await;
+
+    input.close();
+    let _ = reader.await;
+    drop(guard);
+    if let Some(trace) = trace.take() {
+        trace.close().await;
     }
-    // 非阻塞触发后台版本检测（遵守 12 小时缓存节流与 `QSW_NO_UPDATE_CHECK`）
+    let saved = app.saver.flush().await.context("Failed saving TUI config");
+    let action = result?;
+    saved?;
+    Ok(action)
+}
+
+const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
+const TOAST_DURATION: Duration = Duration::from_secs(6);
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(instant) => tokio::time::sleep_until(instant.into()).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn draw_frame(
+    terminal: &mut Terminal<impl ratatui::backend::Backend>,
+    app: &mut TuiApp,
+    trace: Option<&frame_trace::FrameTrace>,
+    event_count: usize,
+) -> io::Result<()> {
+    let started = trace.map(|_| Instant::now());
+    terminal.draw(|f| render::render_ui(f, app))?;
+    if let Some((trace, started)) = trace.zip(started) {
+        trace.record(started.elapsed().as_micros(), event_count);
+    }
+    Ok(())
+}
+
+async fn run_frames(
+    terminal: &mut Terminal<impl ratatui::backend::Backend>,
+    app: &mut TuiApp,
+    input: &mut mpsc::UnboundedReceiver<io::Result<Vec<Event>>>,
+    messages: &mut mpsc::UnboundedReceiver<TuiMessage>,
+    trace: Option<&frame_trace::FrameTrace>,
+) -> Result<TuiExitAction> {
+    draw_frame(terminal, app, trace, 0)?;
+    app.refresh_cli_bins();
+    app.load_user_tokens();
+    app.refresh_all();
     app.spawn_update_check(false);
 
-    let exit_action = loop {
-        // 先排空所有已到达的异步账号刷新、版本检测与文件夹选择结果
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
+    let mut dirty = true;
+    let mut spinner_at = None;
+    loop {
+        let mut first_input = None;
+        let mut first_message = None;
+        if !dirty {
+            let toast_at = app.toast.as_ref().map(|(_, _, at)| *at + TOAST_DURATION);
+            let deadline = spinner_at.into_iter().chain(toast_at).min();
+            tokio::select! {
+                batch = input.recv() => first_input = batch,
+                message = messages.recv() => first_message = message,
+                _ = wait_for_deadline(deadline) => {},
+            }
+            if input.is_closed() && first_input.is_none() && input.is_empty() {
+                anyhow::bail!("Terminal input reader stopped");
+            }
+        }
+
+        let mut event_count = 0;
+        let mut exit = None;
+        while let Some(batch) = first_input.take().or_else(|| input.try_recv().ok()) {
+            let batch = batch?;
+            event_count += batch.len();
+            if exit.is_none() {
+                exit = dispatch_input_batch(app, &batch, cfg!(windows), &mut dirty);
+            }
+        }
+        // In particular, a close or edit received in the same round takes effect before a
+        // directory validation can return an exit action.
+        let mut save_failure = None;
+        while let Some(message) = first_message.take().or_else(|| messages.try_recv().ok()) {
+            event_count += 1;
+            match message {
                 TuiMessage::AccountUpdated { name, key, result } => {
                     app.apply_update(&name, &key, *result);
+                    dirty = true;
                 }
                 TuiMessage::UpdateChecked { result, manual } => {
-                    app.apply_update_check(result, manual);
+                    dirty |= app.apply_update_check(result, manual);
                 }
-                TuiMessage::DirPicked(res) => {
-                    app.apply_picked_dir(res);
+                TuiMessage::CliBinResolved { tab, revision, bin } => {
+                    dirty |= app.apply_cli_bin(tab, revision, bin);
+                }
+                TuiMessage::SaveFailed { revision, error } => {
+                    save_failure = Some((revision, error));
+                }
+                TuiMessage::UserTokensLoaded(tokens) => dirty |= app.apply_user_tokens(tokens),
+                TuiMessage::DirLoaded {
+                    request_id,
+                    recent,
+                    result,
+                } => {
+                    dirty |= app.accepts_dir_load(request_id);
+                    if exit.is_none() {
+                        exit = app.apply_dir_load(request_id, recent, result);
+                    }
+                }
+                TuiMessage::DirPicked { request_id, result } => {
+                    dirty |= app.apply_picked_dir(request_id, result);
                 }
             }
         }
-
-        if app.in_flight > 0 {
-            app.spinner_idx = (app.spinner_idx + 1) % SPINNER_FRAMES.len();
+        dirty |= app.finish_data_batch();
+        if let Some((revision, error)) = save_failure {
+            dirty |= app.apply_save_failure(revision, &error);
+        }
+        if let Some(action) = exit {
+            return Ok(action);
         }
 
-        // Toast 消息展示超过 6 秒后自动隐藏
-        if let Some((_, _, at)) = &app.toast {
-            if at.elapsed() > Duration::from_secs(6) {
+        if app.in_flight == 0 && app.toast.is_none() {
+            spinner_at = None;
+        } else {
+            let now = Instant::now();
+            if app.in_flight > 0 {
+                let at = spinner_at.get_or_insert(now + SPINNER_INTERVAL);
+                if now >= *at {
+                    app.spinner_idx = (app.spinner_idx + 1) % SPINNER_FRAMES.len();
+                    *at = now + SPINNER_INTERVAL;
+                    dirty = true;
+                }
+            } else {
+                spinner_at = None;
+            }
+            if app
+                .toast
+                .as_ref()
+                .is_some_and(|(_, _, at)| now >= *at + TOAST_DURATION)
+            {
                 app.toast = None;
+                dirty = true;
             }
         }
 
-        guard.terminal.draw(|f| render::render_ui(f, &mut app))?;
-
-        // 80ms 事件轮询既能保持键盘响应流畅，又能驱动加载动画平稳刷新
-        if event::poll(Duration::from_millis(80))? {
-            match event::read()? {
-                // bracketed paste：整段文本一次性送达对应弹窗输入框
-                Event::Paste(text) => {
-                    match app.modal {
-                        Modal::Add(_) => app.handle_add_modal_paste(&text),
-                        Modal::RunDir(_) => app.handle_run_dir_modal_paste(&text),
-                        Modal::None | Modal::ConfirmDelete { .. } => {}
-                    }
-                    continue;
-                }
-                Event::Key(key) => {
-                    // Windows 控制台会同时上报 Press / Release / Repeat 事件，必须仅响应 Press 以防止单次按键触发两次操作
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
-                    {
-                        // 弹窗编辑中按 Ctrl+C 优先关闭当前弹窗，避免误退出整个程序丢失输入；
-                        // 主面板（无弹窗）下 Ctrl+C 仍然直接退出。
-                        if app.close_active_modal() {
-                            continue;
-                        }
-                        break TuiExitAction::Quit;
-                    }
-
-                    // 若当前打开了模态弹窗，优先把按键分发给对应弹窗处理
-                    match app.modal {
-                        Modal::Add(_) => {
-                            app.handle_add_modal_key(key);
-                            continue;
-                        }
-                        Modal::ConfirmDelete { .. } => {
-                            app.handle_delete_modal_key(key);
-                            continue;
-                        }
-                        Modal::RunDir(_) => {
-                            if let Some(action) = app.handle_run_dir_modal_key(key) {
-                                break action;
-                            }
-                            continue;
-                        }
-                        Modal::None => {}
-                    }
-
-                    // 主面板全局快捷键分发
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break TuiExitAction::Quit,
-                        KeyCode::Tab | KeyCode::BackTab => {
-                            app.set_active_tab(app.active_tab.toggle())
-                        }
-                        KeyCode::Left => app.set_active_tab(state::RegionTab::Global),
-                        KeyCode::Right => app.set_active_tab(state::RegionTab::China),
-                        KeyCode::Char('1') => app.set_active_tab(state::RegionTab::Global),
-                        KeyCode::Char('2') => app.set_active_tab(state::RegionTab::China),
-                        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-                        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-                        KeyCode::Enter => {
-                            if let Some(snap) = app.selected_snapshot().cloned() {
-                                // 区域未探测完成时阻止盲写（否则 CN 账号会被写进国际版变量）
-                                app.try_switch_selected(&snap.account);
-                            }
-                        }
-                        KeyCode::Char('x') => {
-                            if let Some(snap) = app.selected_snapshot().cloned() {
-                                app.open_run_dir_modal(snap.account);
-                            }
-                        }
-                        KeyCode::Char('b') => app.switch_best(),
-                        KeyCode::Char('r') => app.refresh_all(),
-                        KeyCode::Char('s') => app.cycle_sort(),
-                        KeyCode::Char('c') => app.clear_current_region(),
-                        KeyCode::Char('u') | KeyCode::Char('U') => {
-                            if app.available_update.is_some() {
-                                break TuiExitAction::Update;
-                            }
-                            app.spawn_update_check(true);
-                        }
-                        KeyCode::Char('l') | KeyCode::Char('L') => app.toggle_language(),
-                        KeyCode::Char('a') => {
-                            app.modal = Modal::Add(modal_add::AddModalState::for_region(
-                                app.active_tab.as_region(),
-                            ));
-                        }
-                        KeyCode::Char('d') | KeyCode::Delete => {
-                            if let Some(name) = app.selected_name() {
-                                app.modal = Modal::ConfirmDelete { name };
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
+        if dirty {
+            draw_frame(terminal, app, trace, event_count)?;
+            dirty = false;
         }
+    }
+}
+
+fn dispatch_paste(app: &mut TuiApp, text: &str) -> bool {
+    match app.modal {
+        Modal::Add(_) => app.handle_add_modal_paste(text),
+        Modal::RunDir(_) => app.handle_run_dir_modal_paste(text),
+        Modal::None | Modal::ConfirmDelete { .. } => return false,
+    }
+    true
+}
+
+fn paste_burst(events: &[Event]) -> Option<(usize, String)> {
+    let candidate = |key: &KeyEvent| match key.code {
+        KeyCode::Char(ch) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => Some(ch),
+        KeyCode::Tab if key.modifiers.is_empty() => Some('\t'),
+        KeyCode::Enter if key.modifiers.is_empty() => Some('\n'),
+        _ => None,
     };
+    let mut characters = 0;
+    let mut separators = 0;
+    let mut len = 0;
+    for event in events {
+        let Event::Key(key) = event else { break };
+        if key.kind != KeyEventKind::Release {
+            match candidate(key) {
+                Some('\n' | '\t') => separators += 1,
+                Some(_) => characters += 1,
+                None => break,
+            }
+        }
+        len += 1;
+    }
+    if characters < 3 && (characters == 0 || separators == 0) {
+        return None;
+    }
+    let text = events[..len]
+        .iter()
+        .filter_map(|event| match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => candidate(key),
+            _ => None,
+        })
+        .filter(|&ch| ch != '\n')
+        .collect();
+    Some((len, text))
+}
 
-    // 显式释放 TerminalGuard 以恢复标准终端，确保后续若需启动 `qodercli` 时终端状态干净
-    drop(guard);
-    Ok(exit_action)
+fn dispatch_input_batch(
+    app: &mut TuiApp,
+    mut events: &[Event],
+    merge_paste: bool,
+    dirty: &mut bool,
+) -> Option<TuiExitAction> {
+    while let Some((event, rest)) = events.split_first() {
+        if merge_paste && matches!(app.modal, Modal::Add(_) | Modal::RunDir(_)) {
+            if let Some((len, text)) = paste_burst(events) {
+                *dirty |= dispatch_paste(app, &text);
+                events = &events[len..];
+                continue;
+            }
+        }
+        match event {
+            Event::Paste(text) => *dirty |= dispatch_paste(app, text),
+            Event::Resize(..) => *dirty = true,
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if let Some(exit) = dispatch_key(app, *key, dirty) {
+                    return Some(exit);
+                }
+            }
+            _ => {}
+        }
+        events = rest;
+    }
+    None
+}
+
+fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<TuiExitAction> {
+    if key.kind == KeyEventKind::Repeat {
+        let safe = !key.modifiers.contains(KeyModifiers::CONTROL)
+            && match app.modal {
+                Modal::None => matches!(
+                    key.code,
+                    KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Char('j' | 'k')
+                ),
+                Modal::Add(_) | Modal::RunDir(_) => matches!(
+                    key.code,
+                    KeyCode::Char(_)
+                        | KeyCode::Backspace
+                        | KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Left
+                        | KeyCode::Right
+                ),
+                Modal::ConfirmDelete { .. } => false,
+            };
+        if !safe {
+            return None;
+        }
+    }
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'q'))
+    {
+        if app.close_active_modal() {
+            *dirty = true;
+            return None;
+        }
+        return Some(TuiExitAction::Quit);
+    }
+
+    match app.modal {
+        Modal::Add(_) => app.handle_add_modal_key(key),
+        Modal::ConfirmDelete { .. } => app.handle_delete_modal_key(key),
+        Modal::RunDir(_) => app.handle_run_dir_modal_key(key),
+        Modal::None => match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Some(TuiExitAction::Quit),
+            KeyCode::Tab | KeyCode::BackTab => app.set_active_tab(app.active_tab.toggle()),
+            KeyCode::Left | KeyCode::Char('1') => app.set_active_tab(state::RegionTab::Global),
+            KeyCode::Right | KeyCode::Char('2') => app.set_active_tab(state::RegionTab::China),
+            KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
+            KeyCode::Enter => {
+                if let Some(snap) = app.selected_snapshot().cloned() {
+                    app.try_switch_selected(&snap.account);
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(snap) = app.selected_snapshot().cloned() {
+                    app.open_run_dir_modal(snap.account);
+                }
+            }
+            KeyCode::Char('b') => app.switch_best(),
+            KeyCode::Char('r') => app.refresh_all(),
+            KeyCode::Char('s') => app.cycle_sort(),
+            KeyCode::Char('c') => app.clear_current_region(),
+            KeyCode::Char('u' | 'U') => {
+                if app.available_update.is_some() {
+                    return Some(TuiExitAction::Update);
+                }
+                app.spawn_update_check(true);
+            }
+            KeyCode::Char('l' | 'L') => app.toggle_language(),
+            KeyCode::Char('a') => {
+                app.modal = Modal::Add(modal_add::AddModalState::for_region(
+                    app.active_tab.as_region(),
+                ));
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(name) = app.selected_name() {
+                    app.modal = Modal::ConfirmDelete { name };
+                }
+            }
+            _ => return None,
+        },
+    }
+    *dirty = true;
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Region;
+
+    pub(super) fn account(name: &str, region: Region) -> AccountRecord {
+        AccountRecord {
+            name: name.to_owned(),
+            key: format!("synthetic-{name}"),
+            region,
+            detected_region: None,
+            base_url: Some("http://127.0.0.1:0".to_owned()),
+            note: None,
+            added_at: chrono::Utc::now(),
+            cached_profile: None,
+            cached_quota: None,
+            last_checked_at: None,
+        }
+    }
+
+    pub(super) fn test_app(
+        accounts: Vec<AccountRecord>,
+    ) -> (TuiApp, mpsc::UnboundedReceiver<TuiMessage>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let config = AppConfig {
+            accounts,
+            ..AppConfig::default()
+        };
+        let app = TuiApp::new(config, Language::En, QoderClient::new(3).unwrap(), tx);
+        (app, rx)
+    }
+
+    pub(super) fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn add_paste_burst_after_opening_modal_keeps_enter_and_tab_out_of_actions() {
+        let (mut app, _) = test_app(vec![]);
+        let mut dirty = false;
+        let input = [
+            key(KeyCode::Char('a')),
+            key(KeyCode::Char('m')),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('o'),
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            )),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('o'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('c')),
+            key(KeyCode::Tab),
+            key(KeyCode::Char('k')),
+            key(KeyCode::Enter),
+        ];
+        assert!(dispatch_input_batch(&mut app, &input, true, &mut dirty).is_none());
+        let Modal::Add(state) = &app.modal else {
+            panic!("expected add modal")
+        };
+        assert!(dirty);
+        assert_eq!(state.name, "mock");
+        assert!(state.error.is_none());
+        assert!(state.key.is_empty());
+        assert!(app.config.accounts.is_empty());
+
+        dispatch_input_batch(&mut app, &[key(KeyCode::Tab)], true, &mut dirty);
+        dispatch_input_batch(&mut app, &[key(KeyCode::Enter)], true, &mut dirty);
+        let Modal::Add(state) = &app.modal else {
+            panic!("expected add modal")
+        };
+        assert!(
+            state.error.is_some(),
+            "standalone Enter still submits the form"
+        );
+        dispatch_input_batch(
+            &mut app,
+            &[Event::Paste("  🚀demo\r\n".to_string())],
+            true,
+            &mut dirty,
+        );
+        let Modal::Add(state) = &app.modal else {
+            panic!("expected add modal")
+        };
+        assert_eq!(state.key, "🚀demo");
+        assert!(state.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn separated_typing_and_modified_keys_keep_their_actions() {
+        let (mut app, _) = test_app(vec![]);
+        let mut dirty = false;
+        for ch in ['a', 'r', 'a', 'w'] {
+            dispatch_input_batch(&mut app, &[key(KeyCode::Char(ch))], true, &mut dirty);
+        }
+        let Modal::Add(state) = &app.modal else {
+            panic!("expected add modal")
+        };
+        assert_eq!(state.name, "raw");
+        let control_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let exit = dispatch_input_batch(
+            &mut app,
+            &[key(KeyCode::Char('x')), control_c, key(KeyCode::Char('q'))],
+            true,
+            &mut dirty,
+        );
+        assert!(matches!(exit, Some(TuiExitAction::Quit)));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
+    async fn run_directory_paste_burst_never_turns_a_trailing_enter_into_confirmation() {
+        let (mut app, mut rx) = test_app(vec![account("mock", Region::Global)]);
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().to_string_lossy();
+        let midpoint = raw.char_indices().nth(3).unwrap().0;
+        let mut input = vec![key(KeyCode::Char('x'))];
+        input.extend(raw[..midpoint].chars().map(|ch| key(KeyCode::Char(ch))));
+        input.push(key(KeyCode::Enter));
+        input.extend(raw[midpoint..].chars().map(|ch| key(KeyCode::Char(ch))));
+        input.push(key(KeyCode::Tab));
+        input.push(key(KeyCode::Enter));
+        let mut dirty = false;
+        assert!(dispatch_input_batch(&mut app, &input, true, &mut dirty).is_none());
+        let paste_id = app.dir_request_id;
+        let Modal::RunDir(state) = &app.modal else {
+            panic!("expected run directory modal")
+        };
+        assert_eq!(state.input, raw);
+        assert!(app.accepts_dir_load(paste_id));
+        dispatch_input_batch(&mut app, &[key(KeyCode::Enter)], true, &mut dirty);
+        assert_eq!(
+            app.dir_request_id, paste_id,
+            "Enter while loading must be ignored"
+        );
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+                .await
+                .unwrap();
+            let Some(TuiMessage::DirLoaded {
+                request_id,
+                recent,
+                result,
+            }) = message
+            else {
+                panic!("expected result from directory loader");
+            };
+            assert!(app.apply_dir_load(request_id, recent, result).is_none());
+            if request_id == paste_id {
+                break;
+            }
+        }
+        assert!(matches!(app.modal, Modal::RunDir(_)));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Enter)], true, &mut dirty).is_none());
+        let confirmation_id = app.dir_request_id;
+        assert!(confirmation_id > paste_id);
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+                .await
+                .unwrap();
+            let Some(TuiMessage::DirLoaded {
+                request_id,
+                recent,
+                result,
+            }) = message
+            else {
+                panic!("expected confirmation result");
+            };
+            if request_id == confirmation_id {
+                let action = app.apply_dir_load(request_id, recent, result);
+                assert!(
+                    matches!(action, Some(TuiExitAction::RunAccount { working_dir, .. }) if working_dir.is_dir())
+                );
+                break;
+            }
+            assert!(app.apply_dir_load(request_id, recent, result).is_none());
+        }
+    }
 }
