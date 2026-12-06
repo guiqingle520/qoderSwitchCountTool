@@ -150,6 +150,15 @@ qsw env work --shell powershell | Invoke-Expression
 for /f "delims=" %i in ('qsw env work --shell cmd') do %i
 ```
 
+### Windows Git Bash（Orca 等内置 Bash 终端）
+
+若你通过 Git Bash 或 Orca 内置 Bash 窗口运行 `qodercli` / `qoderclicn`，可将同步脚本一键写入 `~/.bash_profile`（及已存在的 `~/.bashrc`）；此后**每次新开 Git Bash 窗口时会自动从 User 注册表同步最新双区域 PAT**：
+
+```sh
+qsw init bash --install
+source ~/.bash_profile
+```
+
 ### macOS (zsh / Bash)
 
 ```sh

@@ -241,23 +241,55 @@ pub fn format_env_sync_snippets(tokens: &EnvTokenSet, shell: ShellKind) -> Strin
     .join("\n")
 }
 
+/// 生成 Bash / Git Bash 初始化与同步脚本：
+/// - Windows Git Bash 下（Orca 等终端场景）每次开启新终端时自动通过 `__qsw_sync_env`
+///   从 Windows User 注册表同步双区域 PAT，并在每次执行 `qsw` 后再次同步；
+/// - 非 Windows 平台保持透传包装函数，避免清除用户手动 `export` 的会话变量。
+pub fn bash_init_script(exe_path: &Path) -> String {
+    let exe_str = exe_path.to_string_lossy();
+    #[cfg(windows)]
+    let normalized = exe_str.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = exe_str.into_owned();
+    let escaped = normalized.replace('\'', "'\"'\"'");
+
+    if cfg!(windows) {
+        format!(
+            "{MARKER_START}\n\
+__qsw_sync_env() {{\n\
+    local __qsw_out\n\
+    if __qsw_out=\"$('{escaped}' env --shell bash 2>/dev/null)\"; then\n\
+        eval \"${{__qsw_out//$'\\r'/}}\"\n\
+    fi\n\
+}}\n\
+__qsw_sync_env\n\
+qsw() {{\n\
+    '{escaped}' \"$@\"\n\
+    local __qsw_code=$?\n\
+    __qsw_sync_env\n\
+    return $__qsw_code\n\
+}}\n\
+{MARKER_END}"
+        )
+    } else {
+        format!(
+            "{MARKER_START}\n\
+qsw() {{\n\
+    '{escaped}' \"$@\"\n\
+    local code=$?\n\
+    return $code\n\
+}}\n\
+{MARKER_END}"
+        )
+    }
+}
+
 /// 为 `qsw init <shell>` 生成对应 Shell 的集成脚本或引导提示。
 pub fn init_script(shell: ShellKind, exe_path: &Path) -> String {
     let exe_str = exe_path.to_string_lossy();
     match shell {
         ShellKind::PowerShell => powershell_init_script(exe_path),
-        ShellKind::Bash => {
-            let escaped = exe_str.replace('\'', "'\"'\"'");
-            format!(
-                r#"{MARKER_START}
-qsw() {{
-    '{escaped}' "$@"
-    local code=$?
-    return $code
-}}
-{MARKER_END}"#
-            )
-        }
+        ShellKind::Bash => bash_init_script(exe_path),
         ShellKind::Cmd => {
             format!(
                 "@echo off\r\nREM Run `for /f \"delims=\" %i in ('\"{exe_str}\" env ^<name^> --shell cmd') do %i` to apply into current CMD session."
@@ -295,8 +327,8 @@ function qsw {{
     )
 }
 
-/// 基于起止标记注释，在配置文件内容中幂等地插入或替换 `qsw` 初始化代码块。
-pub fn upsert_marked_block(existing: &str, block: &str) -> String {
+/// 基于起止标记注释，按指定换行符（`\r\n` 或 `\n`）幂等地插入或替换 `qsw` 初始化代码块。
+pub fn upsert_marked_block_with_eol(existing: &str, block: &str, eol: &str) -> String {
     if let Some(start_idx) = existing.find(MARKER_START) {
         if let Some(end_rel) = existing[start_idx..].find(MARKER_END) {
             let end_idx = start_idx + end_rel + MARKER_END.len();
@@ -305,24 +337,65 @@ pub fn upsert_marked_block(existing: &str, block: &str) -> String {
             let mut out = String::new();
             if !before.is_empty() {
                 out.push_str(before);
-                out.push_str("\r\n\r\n");
+                out.push_str(eol);
+                out.push_str(eol);
             }
             out.push_str(block);
             if !after.is_empty() {
-                out.push_str("\r\n\r\n");
+                out.push_str(eol);
+                out.push_str(eol);
                 out.push_str(after);
             }
-            out.push_str("\r\n");
+            out.push_str(eol);
             return out;
         }
     }
 
     let trimmed = existing.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
-        format!("{block}\r\n")
+        format!("{block}{eol}")
     } else {
-        format!("{trimmed}\r\n\r\n{block}\r\n")
+        format!("{trimmed}{eol}{eol}{block}{eol}")
     }
+}
+
+// 读取、幂等更新并写回一组 Shell 配置文件
+fn upsert_profile_files(
+    targets: &[PathBuf],
+    block: &str,
+    eol: &str,
+    normalize_lf: bool,
+) -> Result<()> {
+    for path in targets {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create shell profile directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let existing = if path.exists() {
+            fs::read_to_string(path)
+                .with_context(|| format!("Failed to read profile {}", path.display()))?
+        } else {
+            String::new()
+        };
+        let prepared_existing = if normalize_lf {
+            existing.replace("\r\n", "\n")
+        } else {
+            existing
+        };
+        let prepared_block = if normalize_lf {
+            block.replace("\r\n", "\n")
+        } else {
+            block.to_string()
+        };
+        let updated = upsert_marked_block_with_eol(&prepared_existing, &prepared_block, eol);
+        fs::write(path, updated.as_bytes())
+            .with_context(|| format!("Failed to write profile {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// 将 PowerShell `qsw` 同步包装块安装到用户的 PowerShell Profile 文件中（自动探测 PS 5.1 与 PS 7+）。
@@ -359,26 +432,33 @@ pub fn install_powershell_profile(
         list
     };
 
-    for path in &targets {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "Failed to create PowerShell profile directory {}",
-                    parent.display()
-                )
-            })?;
-        }
-        let existing = if path.exists() {
-            fs::read_to_string(path)
-                .with_context(|| format!("Failed to read profile {}", path.display()))?
-        } else {
-            String::new()
-        };
-        let updated = upsert_marked_block(&existing, &block);
-        fs::write(path, updated.as_bytes())
-            .with_context(|| format!("Failed to write profile {}", path.display()))?;
-    }
+    upsert_profile_files(&targets, &block, "\r\n", false)?;
+    Ok(targets)
+}
 
+/// 将 Bash / Git Bash `qsw` 同步包装块以纯 LF 格式写入 `~/.bash_profile`（及已存在的 `~/.bashrc`）。
+pub fn install_bash_profile(
+    exe_path: &Path,
+    profile_override: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let block = bash_init_script(exe_path);
+
+    let targets = if let Some(custom) = profile_override {
+        vec![custom.to_path_buf()]
+    } else {
+        let home = dirs::home_dir()
+            .context("Unable to determine user home directory for Bash profile")?;
+        let bash_profile = home.join(".bash_profile");
+        let bashrc = home.join(".bashrc");
+
+        let mut list = vec![bash_profile];
+        if bashrc.exists() {
+            list.push(bashrc);
+        }
+        list
+    };
+
+    upsert_profile_files(&targets, &block, "\n", true)?;
     Ok(targets)
 }
 
@@ -432,8 +512,8 @@ mod tests {
     fn upsert_marked_block_is_idempotent() {
         let block = powershell_init_script(Path::new(r"C:\Users\WIN10\.cargo\bin\qsw.exe"));
         let initial = "# existing profile\r\nSet-Alias ll Get-ChildItem\r\n";
-        let once = upsert_marked_block(initial, &block);
-        let twice = upsert_marked_block(&once, &block);
+        let once = upsert_marked_block_with_eol(initial, &block, "\r\n");
+        let twice = upsert_marked_block_with_eol(&once, &block, "\r\n");
         assert_eq!(once, twice);
         assert!(once.contains("Set-Alias ll Get-ChildItem"));
         assert!(once.contains("function qsw"));
@@ -460,5 +540,31 @@ mod tests {
             script[qsw_fn_pos..].contains("__qsw_sync_env"),
             "`function qsw` must also sync after running qsw: {script}"
         );
+    }
+
+    #[test]
+    fn bash_init_script_uses_lf_and_syncs_on_windows() {
+        let script = bash_init_script(Path::new(r"C:\o'hare\bin\qsw.exe"));
+        assert!(!script.contains('\r'), "bash init must not contain CR");
+        assert!(script.contains("qsw() {"));
+        if cfg!(windows) {
+            assert!(script.contains("'C:/o'\"'\"'hare/bin/qsw.exe'"));
+            assert!(script.contains("__qsw_sync_env() {"));
+            let sync_call = script.find("\n__qsw_sync_env\n").unwrap();
+            let qsw_fn = script.find("qsw() {").unwrap();
+            assert!(sync_call < qsw_fn);
+            assert!(script[qsw_fn..].contains("__qsw_sync_env"));
+        }
+    }
+
+    #[test]
+    fn upsert_marked_block_with_lf_emits_no_cr() {
+        let block = bash_init_script(Path::new(r"C:\Users\WIN10\.cargo\bin\qsw.exe"));
+        let initial = "# existing profile\nexport FOO=bar\n";
+        let once = upsert_marked_block_with_eol(initial, &block, "\n");
+        let twice = upsert_marked_block_with_eol(&once, &block, "\n");
+        assert_eq!(once, twice);
+        assert!(!once.contains('\r'), "bash profile must stay LF-only");
+        assert!(once.contains("export FOO=bar"));
     }
 }

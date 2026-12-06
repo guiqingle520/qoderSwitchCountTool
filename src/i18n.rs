@@ -1142,14 +1142,14 @@ impl Language {
         }
     }
 
-    /// `qsw init --install` 仅支持 PowerShell 的错误。
+    /// `qsw init --install` 不支持 CMD 的错误。
     pub fn cli_err_install_powershell_only(self, shell: &str) -> String {
         match self {
             Language::Zh => format!(
-                "`--install` 仅支持 PowerShell Profile；请执行 `qsw init {shell}` 并在对应 Shell 配置中 source 输出内容。"
+                "`--install` 仅支持 PowerShell 与 Bash/Git Bash Profile；请执行 `qsw init {shell}` 按提示手动配置。"
             ),
             Language::En => format!(
-                "`--install` is only supported for PowerShell profiles; run `qsw init {shell}` and source the output in your shell rc."
+                "`--install` is only supported for PowerShell and Bash profiles; run `qsw init {shell}` for manual instructions."
             ),
         }
     }
@@ -1162,11 +1162,19 @@ impl Language {
         }
     }
 
-    /// `qsw init --install` 重新加载 Profile 的提示。
+    /// `qsw init powershell --install` 重新加载 Profile 的提示。
     pub fn cli_init_reload_hint(self) -> &'static str {
         match self {
             Language::Zh => "执行 `. $PROFILE` 或重启 PowerShell 即可生效。",
             Language::En => "Reload your profile with `. $PROFILE` or restart PowerShell to activate.",
+        }
+    }
+
+    /// `qsw init bash --install` 重新加载 Profile 的提示。
+    pub fn cli_init_reload_hint_bash(self) -> &'static str {
+        match self {
+            Language::Zh => "执行 `source ~/.bash_profile` 或重新打开 Bash / Git Bash 终端即可生效。",
+            Language::En => "Reload with `source ~/.bash_profile` or open a new Bash / Git Bash terminal to activate.",
         }
     }
 
