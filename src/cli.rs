@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 
 use crate::env_switch::ShellKind;
 use crate::i18n::Language;
-use crate::models::{Region, SortBy};
+use crate::models::{Region, RegionScope, SortBy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,6 +46,10 @@ pub enum Commands {
         /// Sort accounts by a specific field
         #[arg(long, value_enum, default_value_t = SortBy::Remaining)]
         sort: SortBy,
+
+        /// Only show accounts in this region scope (all / global / cn; `auto` is an alias for all)
+        #[arg(long, value_enum, default_value_t = RegionScope::All)]
+        region: RegionScope,
     },
 
     // === 账号管理与批量导入 ===
@@ -148,14 +152,26 @@ pub enum Commands {
         /// Automatically pick the healthy account with the highest remaining credits
         #[arg(long)]
         best: bool,
+
+        /// Restrict --best picking to this region scope (all / global / cn; `auto` is an alias for all)
+        #[arg(long, value_enum, default_value_t = RegionScope::All)]
+        region: RegionScope,
     },
 
     /// Shortcut for `qsw use --best`
-    Auto,
+    Auto {
+        /// Restrict best-account picking to this region scope (all / global / cn; `auto` is an alias for all)
+        #[arg(long, value_enum, default_value_t = RegionScope::All)]
+        region: RegionScope,
+    },
 
     /// Clear global User QODER_PERSONAL_ACCESS_TOKEN (revert to browser login)
     #[command(visible_alias = "logout")]
-    Clear,
+    Clear {
+        /// Which region tokens to clear (all clears both Global and CN tokens)
+        #[arg(long, value_enum, default_value_t = RegionScope::All)]
+        region: RegionScope,
+    },
 
     /// Launch qodercli using a specific account without altering global env
     Run {
@@ -169,6 +185,10 @@ pub enum Commands {
         /// Run qodercli without QODER_PERSONAL_ACCESS_TOKEN (local browser auth)
         #[arg(long)]
         browser: bool,
+
+        /// Target region when using --browser or filtering --best
+        #[arg(long, value_enum, default_value_t = Region::Auto)]
+        region: Region,
 
         /// Working directory to launch qodercli in
         #[arg(short = 'd', long, alias = "cwd")]
@@ -192,6 +212,10 @@ pub enum Commands {
         /// Print unset/clear command instead of setting a key
         #[arg(long)]
         clear: bool,
+
+        /// Target region scope when using --clear (all clears both Global and CN)
+        #[arg(long, value_enum, default_value_t = RegionScope::All)]
+        region: RegionScope,
 
         /// Target shell syntax
         #[arg(long, value_enum, default_value_t = ShellKind::default())]

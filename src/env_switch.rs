@@ -1,7 +1,8 @@
 //! 跨平台环境变量与 Shell 集成模块。
 //!
-//! 负责读取/写入进程级与 Windows User 级 `QODER_PERSONAL_ACCESS_TOKEN`（`HKCU\Environment`），
-//! 生成各 Shell 生效片段，以及幂等地将同步包装函数安装到 PowerShell Profile。
+//! 负责读取/写入进程级与 Windows User 级 `QODER_PERSONAL_ACCESS_TOKEN`（国际版）及
+//! `QODERCN_PERSONAL_ACCESS_TOKEN`（国内版），生成各 Shell 生效片段，
+//! 以及幂等地将双变量同步包装函数安装到 PowerShell Profile。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 
-/// Qoder CLI 读取个人访问令牌所使用的环境变量名。
+use crate::models::{EnvTokenSet, Region, RegionScope};
+
+/// Qoder 国际版 CLI 读取个人访问令牌所使用的环境变量名。
 pub const ENV_TOKEN_KEY: &str = "QODER_PERSONAL_ACCESS_TOKEN";
+
+/// Qoder 国内版 CLI（`qoderclicn`）读取个人访问令牌所使用的环境变量名。
+pub const ENV_CN_TOKEN_KEY: &str = "QODERCN_PERSONAL_ACCESS_TOKEN";
+
+/// 所有需要维护的双区域 PAT 环境变量名列表。
+pub const ALL_ENV_TOKEN_KEYS: [&str; 2] = [ENV_TOKEN_KEY, ENV_CN_TOKEN_KEY];
 
 // PowerShell/Bash Profile 中用于定位并幂等更新 `qsw` 包装块的起止标记
 const MARKER_START: &str = "# >>> qsw initialize >>>";
@@ -41,17 +50,38 @@ impl Default for ShellKind {
     }
 }
 
-/// 读取当前进程环境变量中的 PAT 令牌（为空或仅空白字符时视作未设置）。
-pub fn read_process_token() -> Option<String> {
-    std::env::var(ENV_TOKEN_KEY)
+// 读取当前进程中指定环境变量名的非空令牌
+fn read_process_var(env_key: &str) -> Option<String> {
+    std::env::var(env_key)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-/// 从 Windows 注册表 `HKCU\Environment` 读取持久化保存的 User 级令牌。
+/// 同时读取当前进程环境变量中的国际版与国内版 PAT 令牌。
+pub fn read_process_tokens() -> EnvTokenSet {
+    EnvTokenSet {
+        global: read_process_var(ENV_TOKEN_KEY),
+        china: read_process_var(ENV_CN_TOKEN_KEY),
+    }
+}
+
 #[cfg(windows)]
-pub fn read_user_persistent_token() -> Result<Option<String>> {
+fn read_registry_var(env_key_handle: &winreg::RegKey, var_name: &str) -> Result<Option<String>> {
+    use std::io::ErrorKind;
+    match env_key_handle.get_value::<String, _>(var_name) {
+        Ok(val) => {
+            let trimmed = val.trim().to_string();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Failed reading {var_name} from registry")),
+    }
+}
+
+/// 从 Windows 注册表 `HKCU\Environment` 读取持久化保存的双区域 User 级令牌。
+#[cfg(windows)]
+pub fn read_user_persistent_tokens() -> Result<EnvTokenSet> {
     use std::io::ErrorKind;
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
@@ -59,40 +89,37 @@ pub fn read_user_persistent_token() -> Result<Option<String>> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let env_key = match hkcu.open_subkey("Environment") {
         Ok(k) => k,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(EnvTokenSet::default()),
         Err(e) => return Err(e).context("Failed to open HKCU\\Environment"),
     };
 
-    match env_key.get_value::<String, _>(ENV_TOKEN_KEY) {
-        Ok(val) => {
-            let trimmed = val.trim().to_string();
-            Ok((!trimmed.is_empty()).then_some(trimmed))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("Failed reading {ENV_TOKEN_KEY} from registry")),
-    }
+    Ok(EnvTokenSet {
+        global: read_registry_var(&env_key, ENV_TOKEN_KEY)?,
+        china: read_registry_var(&env_key, ENV_CN_TOKEN_KEY)?,
+    })
 }
 
-/// 非 Windows 平台无 User 级注册表持久化，统一返回 `Ok(None)`。
+/// 非 Windows 平台无 User 级注册表持久化，统一返回空集合。
 #[cfg(not(windows))]
-pub fn read_user_persistent_token() -> Result<Option<String>> {
-    Ok(None)
+pub fn read_user_persistent_tokens() -> Result<EnvTokenSet> {
+    Ok(EnvTokenSet::default())
 }
 
-/// 将令牌持久化写入 Windows User 级环境变量（`HKCU\Environment`）并广播系统环境变更通知。
+/// 按账号区域将令牌持久化写入对应 Windows User 级环境变量并广播变更通知。
 #[cfg(windows)]
-pub fn set_user_persistent_token(token: &str) -> Result<()> {
+pub fn set_user_persistent_token_for(region: Region, token: &str) -> Result<()> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
+    let var_name = region.env_token_key();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (env_key, _) = hkcu
         .create_subkey("Environment")
         .context("Failed to open/create HKCU\\Environment")?;
 
     env_key
-        .set_value(ENV_TOKEN_KEY, &token)
-        .with_context(|| format!("Failed to write {ENV_TOKEN_KEY} to HKCU\\Environment"))?;
+        .set_value(var_name, &token)
+        .with_context(|| format!("Failed to write {var_name} to HKCU\\Environment"))?;
 
     broadcast_env_change();
     Ok(())
@@ -100,16 +127,22 @@ pub fn set_user_persistent_token(token: &str) -> Result<()> {
 
 /// 非 Windows 平台不支持写入 Windows 注册表，提示改用 `qsw env` 在当前 Shell 生效。
 #[cfg(not(windows))]
-pub fn set_user_persistent_token(_token: &str) -> Result<()> {
+pub fn set_user_persistent_token_for(_region: Region, _token: &str) -> Result<()> {
     anyhow::bail!("Windows Registry persistence is only available on Windows; use `qsw env` instead")
 }
 
-/// 从 Windows User 级环境变量（`HKCU\Environment`）删除 `QODER_PERSONAL_ACCESS_TOKEN` 并广播通知。
+/// 从 Windows User 级环境变量删除指定范围（`All` 时同时删除双区域）PAT 并广播通知。
 #[cfg(windows)]
-pub fn clear_user_persistent_token() -> Result<()> {
+pub fn clear_user_persistent_token_for(scope: RegionScope) -> Result<()> {
     use std::io::ErrorKind;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
     use winreg::RegKey;
+
+    let keys: Vec<&str> = scope
+        .regions()
+        .iter()
+        .map(|r| r.env_token_key())
+        .collect();
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let env_key = match hkcu.open_subkey_with_flags("Environment", KEY_QUERY_VALUE | KEY_SET_VALUE)
@@ -119,11 +152,13 @@ pub fn clear_user_persistent_token() -> Result<()> {
         Err(e) => return Err(e).context("Failed to open HKCU\\Environment for deletion"),
     };
 
-    match env_key.delete_value(ENV_TOKEN_KEY) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("Failed deleting {ENV_TOKEN_KEY} from registry"))
+    for var_name in keys {
+        match env_key.delete_value(var_name) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed deleting {var_name} from registry"))
+            }
         }
     }
 
@@ -133,7 +168,7 @@ pub fn clear_user_persistent_token() -> Result<()> {
 
 /// 非 Windows 平台无 User 级注册表项需要清理，直接返回成功。
 #[cfg(not(windows))]
-pub fn clear_user_persistent_token() -> Result<()> {
+pub fn clear_user_persistent_token_for(_scope: RegionScope) -> Result<()> {
     Ok(())
 }
 
@@ -159,27 +194,51 @@ fn broadcast_env_change() {
     }
 }
 
-/// 生成用于在当前 Shell 会话中设置或清除 `QODER_PERSONAL_ACCESS_TOKEN` 的命令片段。
-pub fn format_env_snippet(token: Option<&str>, shell: ShellKind) -> String {
+/// 生成用于在当前 Shell 会话中设置或清除指定 PAT 环境变量的命令片段。
+pub fn format_env_snippet_for_key(env_key: &str, token: Option<&str>, shell: ShellKind) -> String {
     match (shell, token) {
         (ShellKind::PowerShell, Some(tok)) => {
             // PowerShell 单引号字符串内通过双写单引号进行转义
             let escaped = tok.replace('\'', "''");
-            format!("$env:{ENV_TOKEN_KEY} = '{escaped}'")
+            format!("$env:{env_key} = '{escaped}'")
         }
         (ShellKind::PowerShell, None) => {
-            format!("Remove-Item Env:{ENV_TOKEN_KEY} -ErrorAction SilentlyContinue")
+            format!("Remove-Item Env:{env_key} -ErrorAction SilentlyContinue")
         }
         // Windows CMD 会把 `set VAR="..."` 中的双引号作为变量值本身的一部分，因此严禁加引号
-        (ShellKind::Cmd, Some(tok)) => format!("set {ENV_TOKEN_KEY}={tok}"),
-        (ShellKind::Cmd, None) => format!("set {ENV_TOKEN_KEY}="),
+        (ShellKind::Cmd, Some(tok)) => format!("set {env_key}={tok}"),
+        (ShellKind::Cmd, None) => format!("set {env_key}="),
         (ShellKind::Bash, Some(tok)) => {
             // Bash 单引号字符串内通过 `'"'"'` 安全拼出单引号字符
             let escaped = tok.replace('\'', "'\"'\"'");
-            format!("export {ENV_TOKEN_KEY}='{escaped}'")
+            format!("export {env_key}='{escaped}'")
         }
-        (ShellKind::Bash, None) => format!("unset {ENV_TOKEN_KEY}"),
+        (ShellKind::Bash, None) => format!("unset {env_key}"),
     }
+}
+
+/// 按区域范围生成设置或清除 PAT 环境变量的 Shell 命令片段。
+///
+/// 清除（`token` 为 `None`）时覆盖范围内全部区域变量；设置时仅作用于范围收敛出的单个区域
+/// （`All` 回退为国际版变量，因此调用方在已知账号区域时应传入 [`RegionScope::from_region`]）。
+pub fn format_env_snippet_for(scope: RegionScope, token: Option<&str>, shell: ShellKind) -> String {
+    if token.is_none() && scope == RegionScope::All {
+        return ALL_ENV_TOKEN_KEYS
+            .iter()
+            .map(|k| format_env_snippet_for_key(k, None, shell))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    format_env_snippet_for_key(scope.to_region().env_token_key(), token, shell)
+}
+
+/// 生成一次性将国际版与国内版 User 级令牌状态同步到当前 Shell 的语句。
+pub fn format_env_sync_snippets(tokens: &EnvTokenSet, shell: ShellKind) -> String {
+    [
+        format_env_snippet_for_key(ENV_TOKEN_KEY, tokens.global.as_deref(), shell),
+        format_env_snippet_for_key(ENV_CN_TOKEN_KEY, tokens.china.as_deref(), shell),
+    ]
+    .join("\n")
 }
 
 /// 为 `qsw init <shell>` 生成对应 Shell 的集成脚本或引导提示。
@@ -207,20 +266,22 @@ qsw() {{
     }
 }
 
-/// 生成 PowerShell 包装函数：执行 `qsw` 后回读 User 级环境变量并同步到当前会话，同时保留原始退出码。
+/// 生成 PowerShell 包装函数：执行 `qsw` 后回读国际版与国内版 User 级环境变量并同步到当前会话，同时保留原始退出码。
 pub fn powershell_init_script(exe_path: &Path) -> String {
-    // 由于子进程无法直接修改父终端进程的环境变量，通过包装函数在每次命令结束后同步 `$env:`
+    // 由于子进程无法直接修改父终端进程的环境变量，通过包装函数在每次命令结束后同步两个 `$env:`
     let escaped = exe_path.to_string_lossy().replace('\'', "''");
     format!(
         r#"{MARKER_START}
 function qsw {{
     & '{escaped}' @args
     $__qsw_code = $LASTEXITCODE
-    $__qsw_user_tok = [Environment]::GetEnvironmentVariable('{ENV_TOKEN_KEY}', 'User')
-    if ([string]::IsNullOrEmpty($__qsw_user_tok)) {{
-        Remove-Item Env:{ENV_TOKEN_KEY} -ErrorAction SilentlyContinue
-    }} else {{
-        $env:{ENV_TOKEN_KEY} = $__qsw_user_tok
+    foreach ($__qsw_var in @('{ENV_TOKEN_KEY}', '{ENV_CN_TOKEN_KEY}')) {{
+        $__qsw_user_tok = [Environment]::GetEnvironmentVariable($__qsw_var, 'User')
+        if ([string]::IsNullOrEmpty($__qsw_user_tok)) {{
+            Remove-Item "Env:$__qsw_var" -ErrorAction SilentlyContinue
+        }} else {{
+            Set-Item "Env:$__qsw_var" $__qsw_user_tok
+        }}
     }}
     $global:LASTEXITCODE = $__qsw_code
 }}
@@ -322,29 +383,42 @@ mod tests {
     #[test]
     fn env_snippet_formatting_follows_shell_rules() {
         assert_eq!(
-            format_env_snippet(Some("pt-abc'123"), ShellKind::PowerShell),
+            format_env_snippet_for(
+                RegionScope::Global,
+                Some("pt-abc'123"),
+                ShellKind::PowerShell
+            ),
             "$env:QODER_PERSONAL_ACCESS_TOKEN = 'pt-abc''123'"
         );
         assert_eq!(
-            format_env_snippet(None, ShellKind::PowerShell),
-            "Remove-Item Env:QODER_PERSONAL_ACCESS_TOKEN -ErrorAction SilentlyContinue"
+            format_env_snippet_for(RegionScope::China, Some("pt-cn-123"), ShellKind::PowerShell),
+            "$env:QODERCN_PERSONAL_ACCESS_TOKEN = 'pt-cn-123'"
+        );
+        assert_eq!(
+            format_env_snippet_for(RegionScope::All, None, ShellKind::PowerShell),
+            "Remove-Item Env:QODER_PERSONAL_ACCESS_TOKEN -ErrorAction SilentlyContinue\nRemove-Item Env:QODERCN_PERSONAL_ACCESS_TOKEN -ErrorAction SilentlyContinue"
         );
         // CMD must never wrap value in double quotes
         assert_eq!(
-            format_env_snippet(Some("pt-abc-123"), ShellKind::Cmd),
-            "set QODER_PERSONAL_ACCESS_TOKEN=pt-abc-123"
+            format_env_snippet_for(RegionScope::China, Some("pt-cn-123"), ShellKind::Cmd),
+            "set QODERCN_PERSONAL_ACCESS_TOKEN=pt-cn-123"
         );
         assert_eq!(
-            format_env_snippet(None, ShellKind::Cmd),
+            format_env_snippet_for(RegionScope::Global, None, ShellKind::Cmd),
             "set QODER_PERSONAL_ACCESS_TOKEN="
         );
         assert_eq!(
-            format_env_snippet(Some("pt-abc-123"), ShellKind::Bash),
+            format_env_snippet_for(RegionScope::Global, Some("pt-abc-123"), ShellKind::Bash),
             "export QODER_PERSONAL_ACCESS_TOKEN='pt-abc-123'"
         );
         assert_eq!(
-            format_env_snippet(None, ShellKind::Bash),
-            "unset QODER_PERSONAL_ACCESS_TOKEN"
+            format_env_snippet_for(RegionScope::China, None, ShellKind::Bash),
+            "unset QODERCN_PERSONAL_ACCESS_TOKEN"
+        );
+        // 单区域范围清除只影响该区域变量
+        assert_eq!(
+            format_env_snippet_for(RegionScope::China, None, ShellKind::PowerShell),
+            "Remove-Item Env:QODERCN_PERSONAL_ACCESS_TOKEN -ErrorAction SilentlyContinue"
         );
     }
 
@@ -357,5 +431,7 @@ mod tests {
         assert_eq!(once, twice);
         assert!(once.contains("Set-Alias ll Get-ChildItem"));
         assert!(once.contains("function qsw"));
+        assert!(once.contains("QODER_PERSONAL_ACCESS_TOKEN"));
+        assert!(once.contains("QODERCN_PERSONAL_ACCESS_TOKEN"));
     }
 }

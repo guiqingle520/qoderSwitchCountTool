@@ -27,10 +27,11 @@
 
 ## 功能特性
 
-- **多区域并发查询**：实时并发查询所有账号的套餐额度、加油包、组织资源包与到期时间，`auto` 区域自动探测并缓存所属区。
+- **多区域并发查询**：实时并发查询所有账号的套餐额度、加油包、组织资源包与到期时间，`auto` 区域自动探测并缓存所属区；批量刷新内置并发上限（6 路），避免触发服务端限流。
 - **CLI 与交互式 TUI**：提供 `qsw ls` 彩色表格 / JSON 输出以及全屏 TUI 面板，支持中英文界面一键实时切换。
 - **灵活切换与隔离启动**：支持修改 Windows User 级环境变量、生成 PowerShell / Bash / CMD 会话片段，以及通过 `qsw run` 临时注入或清除 PAT 启动 `qodercli`。
 - **安全导入与诊断**：支持无回显密钥录入与多格式批量导入；内置 `qsw status` 与 `qsw doctor --raw` 脱敏排查端点连通性。
+- **本地密钥加密**：Windows 下 `accounts.json` 中的 PAT 经 DPAPI 透明加密后落盘，兼容旧版明文配置平滑迁移；写入全程原子替换。
 - **在线检测与自更新**：支持从 GitHub Releases 自动检测新版本并经 SHA256 校验后原地替换更新。
 
 ## 安装
@@ -86,22 +87,38 @@ qsw run --best -- -p "hello"
 | 命令 | 别名 | 常用参数 | 说明 |
 | --- | --- | --- | --- |
 | `qsw` / `qsw tui` | — | — | 启动交互式 TUI 面板（默认命令） |
-| `qsw ls` | `list` | `--json`、`--no-refresh`、`--sort <remaining\|name\|usage\|region>` | 查询并展示账号积分列表 |
+| `qsw ls` | `list` | `--json`、`--no-refresh`、`--sort <remaining\|name\|usage\|region>`、`--region <all\|global\|cn>` | 查询并展示账号积分列表（`--region` 按区域范围过滤） |
 | `qsw add [NAME]` | — | `--key <KEY\|->`、`--region <auto\|global\|cn>`、`--base-url`、`--note`、`--no-verify`、`--force` | 添加新账号（省略 `--key` 进入遮罩输入） |
 | `qsw import <FILE>` | — | `--region <auto\|global\|cn>`、`--no-verify`、`--force` | 从文本或 JSON 文件批量导入账号 |
 | `qsw edit <NAME>` | — | `--key`、`--region`、`--base-url`、`--clear-base-url`、`--note` | 修改已有账号配置 |
 | `qsw rename <OLD> <NEW>` | — | — | 重命名账号别名 |
 | `qsw rm <NAME>` | `remove`, `del` | — | 删除已保存账号 |
-| `qsw use [NAME]` | `switch` | `--best` | 切换 Windows User 级 PAT 至指定或最多积分账号 |
-| `qsw auto` | — | — | `qsw use --best` 的快捷方式 |
-| `qsw clear` | `logout` | — | 清除 User 级 PAT，恢复 `~/.qoder` 浏览器登录 |
-| `qsw run [NAME]` | — | `--best`、`--browser`、`-d/--dir <DIR>`、`--pick`、`-- <ARGS>...` | 不改全局环境，在指定目录按账号或浏览器模式单次运行 `qodercli` |
-| `qsw env [NAME]` | — | `--clear`、`--shell <powershell\|cmd\|bash>` | 输出在当前 Shell 设置或清除 PAT 的语句 |
+| `qsw use [NAME]` | `switch` | `--best`、`--region <all\|global\|cn>` | 切换 Windows User 级 PAT 至指定账号；`--best` 时在 `--region` 范围内择优 |
+| `qsw auto` | — | `--region <all\|global\|cn>` | `qsw use --best` 的快捷方式（`--region` 限定择优范围） |
+| `qsw clear` | `logout` | `--region <all\|global\|cn>` | 清除 User 级 PAT（默认 `all` 同时清除国际版/国内版），恢复 `~/.qoder` / `~/.qoder-cn` 浏览器登录 |
+| `qsw run [NAME]` | — | `--best`、`--browser`、`--region <auto\|global\|cn>`、`-d/--dir <DIR>`、`--pick`、`-- <ARGS>...` | 不改全局环境，按账号区域自动匹配 `qodercli` / `qoderclicn` 在指定目录单次运行 |
+| `qsw env [NAME]` | — | `--clear`、`--region <all\|global\|cn>`、`--shell <powershell\|cmd\|bash>` | 输出在当前 Shell 设置或清除对应区域 PAT 的语句 |
 | `qsw init <SHELL>` | — | `--install`、`--profile-path <PATH>` | 输出 Shell 包装脚本或安装到 PowerShell Profile |
 | `qsw status` | `current` | `--verify-cli`、`--json` | 查看当前生效认证源与环境变量同步状态 |
 | `qsw doctor [NAME]` | — | `--raw` | 诊断 `qodercli` 路径、OpenAPI 连通性与脱敏接口响应 |
 | `qsw lang [zh\|en]` | — | — | 查看或持久化默认界面语言 |
 | `qsw update` | `upgrade` | `--check`、`--version <TAG>`、`--force` | 检测 GitHub 新版本或原地在线更新 |
+
+### 区域参数：`Region` 与 `RegionScope`
+
+`qsw` 区分两种区域语义，避免 `--region auto` 语义过载：
+
+- **账号区域（`Region`：`auto` / `global` / `cn`）** —— 用于 `qsw add` / `import` / `edit` / `run`，描述单个账号归属；`auto` 表示联网自动探测。
+- **范围筛选（`RegionScope`：`all` / `global` / `cn`）** —— 用于 `qsw ls` / `use` / `auto` / `clear` / `env`，描述一次操作覆盖哪些区域；`all` 表示不限定区域。**`auto` 仍作为 `all` 的向后兼容别名可用。**
+
+```powershell
+# 只看国内版账号
+qsw ls --region cn
+
+# 只在国际版账号里挑选剩余积分最多的健康账号并切换
+qsw auto --region global
+qsw use --best --region cn
+```
 
 `qsw import` 支持以下格式（文本格式自动忽略 `#`、`//` 注释行）：
 
@@ -114,7 +131,7 @@ qsw run --best -- -p "hello"
 
 ### Windows PowerShell
 
-将自动同步函数写入 `$PROFILE`（幂等更新），此后执行 `qsw use` / `qsw auto` / `qsw clear` 或在 TUI 中切换后，当前终端的 `$env:QODER_PERSONAL_ACCESS_TOKEN` 会立即同步：
+将自动同步函数写入 `$PROFILE`（幂等更新），此后执行 `qsw use` / `qsw auto` / `qsw clear` 或在 TUI 中切换后，当前终端的 `$env:QODER_PERSONAL_ACCESS_TOKEN`（国际版 `qodercli`）与 `$env:QODERCN_PERSONAL_ACCESS_TOKEN`（国内版 `qoderclicn`）会立即同步：
 
 ```powershell
 qsw init powershell --install
@@ -139,7 +156,7 @@ for /f "delims=" %i in ('qsw env work --shell cmd') do %i
 # 在当前终端使用指定账号
 eval "$(qsw env work --shell bash)"
 
-# 清除当前终端 PAT，恢复浏览器登录
+# 清除当前终端两个区域的 PAT，恢复 ~/.qoder / ~/.qoder-cn 浏览器登录
 eval "$(qsw env --clear --shell bash)"
 ```
 
@@ -147,15 +164,17 @@ eval "$(qsw env --clear --shell bash)"
 
 | 按键 | 操作 |
 | --- | --- |
-| `↑` / `↓` 或 `k` / `j` | 上下移动选中的账号 |
-| `Enter` | 切换全局 User 级 PAT 至选中账号 |
-| `x` | 弹出工作目录选择框（支持输入路径、最近目录、目录浏览与 `Ctrl+O` 系统文件夹选择器），确认后以选中账号启动 `qodercli` |
-| `b` | 自动切换至剩余积分最多的健康账号 |
+| `Tab` / `←` / `→` / `1` / `2` | 切换 **Qoder (国际版)** / **Qoder CN (国内版)** 区域页签 |
+| `↑` / `↓` 或 `k` / `j` | 上下移动当前页签中选中的账号 |
+| `Enter` | 切换当前页签对应区域的 User 级 PAT 至选中账号 |
+| `x` | 弹出工作目录选择框（支持输入路径、最近目录、目录浏览与 `Ctrl+O` 系统文件夹选择器），按账号区域启动 `qodercli` 或 `qoderclicn` |
+| `Ctrl+V` / 鼠标粘贴 | 在「新增账号」与「选择启动目录」弹窗输入框中粘贴。目录弹窗粘贴会**整体替换**原输入（无需先 `Ctrl+U`），自动清洗换行与外层引号（兼容 Windows 资源管理器「复制文件地址」），若结果为有效目录则同步刷新下方目录浏览区；新增账号弹窗过滤换行并去除首尾空白 |
+| `b` | 自动切换至当前页签内剩余积分最多的健康账号 |
 | `r` | 并发刷新所有账号积分 |
-| `a` | 新增账号（`Tab` 切字段，`←`/`→`/`空格` 切区域，`Enter` 保存） |
+| `a` | 新增账号（默认选中当前页签区域；`Tab` 切字段，`←`/`→`/`空格` 切区域，`Enter` 保存） |
 | `d` / `Delete` | 移除选中账号（需二次确认） |
 | `s` | 循环切换排序方式（剩余积分 / 别名 / 使用率 / 区域） |
-| `c` | 清除全局 User 级 PAT |
+| `c` | 清除当前页签对应区域的 User 级 PAT（`QODER_PERSONAL_ACCESS_TOKEN` 或 `QODERCN_PERSONAL_ACCESS_TOKEN`） |
 | `u` | 检测新版本或直接执行在线更新 |
 | `l` | 切换简体中文 / English 界面并保存 |
 | `q` / `Esc` / `Ctrl+C` | 退出面板 |
@@ -182,9 +201,21 @@ qsw update --version v0.1.0 --force
 - `accounts.json`：已保存账号、额度缓存与工具设置（类 Unix 下以 `0600` 权限写入）。
 - `update-check.json`：最近一次版本检测缓存。
 
+### 密钥本地加密（Windows DPAPI）
+
+在 Windows 上，持久化到 `accounts.json` 的 PAT 密钥会通过系统 DPAPI（`CryptProtectData` / `CryptUnprotectData`）透明加密，磁盘上形如 `dpapi:v1:<base64>`：
+
+- **透明**：加解密只在读写配置文件时发生，内存中的密钥与所有 CLI / TUI 输出始终是明文，无需额外解锁步骤。
+- **绑定当前用户**：DPAPI 密文只能由同一 Windows 用户在同一台机器上解密，复制 `accounts.json` 到其他账户也无法还原密钥。
+- **平滑迁移**：旧版明文 `accounts.json` 可直接加载，下一次保存时自动升级为加密格式。
+- **非 Windows 平台**不做 DPAPI 加密，继续依赖 `0600` 文件权限保护明文密钥。
+
+写入采用「唯一临时文件（文件名含 PID + 纳秒时间戳 + 递增序号）+ 原子替换」策略：Windows 使用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`，其余平台使用 `fs::rename`，确保异常中断或多进程并发写不会损坏原配置文件。
+
 | 环境变量 | 说明 |
 | --- | --- |
-| `QODER_PERSONAL_ACCESS_TOKEN` | Qoder CLI 读取的个人访问令牌（进程级优先于 User 级） |
+| `QODER_PERSONAL_ACCESS_TOKEN` | 国际版 Qoder CLI（`qodercli`）读取的个人访问令牌（进程级优先于 User 级） |
+| `QODERCN_PERSONAL_ACCESS_TOKEN` | 国内版 Qoder CLI（`qoderclicn`）读取的个人访问令牌（进程级优先于 User 级） |
 | `QSW_CONFIG_DIR` | 自定义配置与缓存存储目录 |
 | `QSW_LANG` | 临时覆盖界面语言（`zh` / `en`） |
 | `QSW_NO_UPDATE_CHECK` | 设为 `1` / `true` / `yes` 关闭自动后台更新检测 |
