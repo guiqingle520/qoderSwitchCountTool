@@ -1,3 +1,7 @@
+//! `qsw` 程序入口与 CLI 子命令分发模块。
+//!
+//! 负责初始化全局配置与双语环境、解析命令行参数并调度 TUI 面板或各个 CLI 子命令处理器。
+
 mod api;
 mod cli;
 mod env_switch;
@@ -38,6 +42,7 @@ use crate::store::{
 };
 use crate::tui::{run_tui, TuiExitAction};
 
+// 程序异步入口：统一捕获运行错误并以红色前缀打印到标准错误后退出
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
@@ -46,19 +51,24 @@ async fn main() {
     }
 }
 
+// 解析 CLI、确定生效语言并分发至对应子命令
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     let mut cfg = load_config()?;
+    // 界面语言生效优先级：`--lang` 参数 > `QSW_LANG` 环境变量 > 配置文件持久化语言
     let lang = cli
         .lang
         .or_else(Language::from_env)
         .unwrap_or(cfg.settings.language);
     let client = QoderClient::new(cfg.settings.timeout_secs)?;
 
+    // 未指定子命令时默认启动交互式 TUI 面板
     match cli.command.unwrap_or(Commands::Tui) {
         Commands::Tui => {
             let action = run_tui(cfg.clone(), client, lang).await?;
+            // 若用户在 TUI 中按下 `x`，会在完全释放终端后再在此处启动目标账号对应的 qodercli
             if let TuiExitAction::RunAccount(acc) = action {
+                // 重新加载一次配置，确保感知到 TUI 运行期间修改的设置或区域信息
                 let latest_cfg = load_config().unwrap_or(cfg);
                 let cli_bin = resolve_cli_bin(&latest_cfg.settings, acc.effective_region());
                 let code = run_qodercli(&cli_bin, Some(&acc.key), &[])?;
@@ -167,6 +177,7 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+// 按需并发刷新所有账号快照；仅当探测到区域变更或请求成功更新了缓存时才回写配置文件
 async fn refresh_snapshots(
     cfg: &mut AppConfig,
     client: &QoderClient,
@@ -175,6 +186,7 @@ async fn refresh_snapshots(
     let process_token = read_process_token();
     let user_token = read_user_persistent_token().ok().flatten();
 
+    // 开启 `--no-refresh` 或当前无账号时直接基于本地缓存构造快照
     if !do_refresh || cfg.accounts.is_empty() {
         return Ok(cfg
             .accounts
@@ -226,6 +238,7 @@ async fn refresh_snapshots(
     Ok(snapshots)
 }
 
+// 处理 `qsw ls`：刷新（可选）、排序并输出 JSON 或彩色表格
 async fn handle_ls(
     cfg: &mut AppConfig,
     client: &QoderClient,
@@ -273,6 +286,7 @@ async fn handle_ls(
     Ok(())
 }
 
+// 从 stdin（`--key -`）、命令行参数或无回显交互输入读取 PAT 密钥
 fn read_key_from_input(key_arg: Option<String>, prompt: &str) -> Result<String> {
     let raw = match key_arg.as_deref() {
         Some("-") => {
@@ -292,6 +306,7 @@ fn read_key_from_input(key_arg: Option<String>, prompt: &str) -> Result<String> 
     Ok(trimmed)
 }
 
+// 处理 `qsw add`：读取密钥、按需联网校验并保存到本地配置
 #[allow(clippy::too_many_arguments)]
 async fn handle_add(
     cfg: &mut AppConfig,
@@ -348,6 +363,7 @@ async fn handle_add(
     Ok(())
 }
 
+// 将单次拉取结果回填到账号记录（含探测区域、缓存额度、用户资料及检查时间）
 fn apply_fetch_to_record(record: &mut AccountRecord, res: AccountFetchResult) -> Result<()> {
     if let Some(reg) = res.detected_region {
         record.detected_region = Some(reg);
@@ -365,6 +381,7 @@ fn apply_fetch_to_record(record: &mut AccountRecord, res: AccountFetchResult) ->
     }
 }
 
+// 处理 `qsw import`：解析文件后先在临时配置中预校验去重，再按需并发验证导入
 async fn handle_import(
     cfg: &mut AppConfig,
     client: &QoderClient,
@@ -381,6 +398,7 @@ async fn handle_import(
         return Ok(());
     }
 
+    // 使用 `temp_cfg` 副本预演重名、重复密钥检查和 `acc-N` 自动编号，避免校验阶段污染主配置
     let mut staged = Vec::with_capacity(entries.len());
     let mut temp_cfg = cfg.clone();
 
@@ -452,6 +470,7 @@ async fn handle_import(
     Ok(())
 }
 
+// 处理 `qsw edit`：更新指定账号字段；若变更密钥/区域/自定义地址则清空旧缓存
 fn handle_edit(
     cfg: &mut AppConfig,
     name: &str,
@@ -469,6 +488,7 @@ fn handle_edit(
     let acc = find_account_mut(cfg, name)
         .with_context(|| format!("Account '{name}' not found"))?;
 
+    // 仅修改备注时保留现有额度缓存；变更认证或端点相关字段时则失效旧缓存以免展示过期信息
     let mut clear_cache = false;
     if let Some(new_key) = resolved_key {
         acc.key = new_key;
@@ -504,6 +524,7 @@ fn handle_edit(
     Ok(())
 }
 
+// 处理 `qsw use` / `qsw auto`：将指定或积分最多的健康账号写入 User 级持久化环境变量
 async fn handle_use(
     cfg: &mut AppConfig,
     client: &QoderClient,
@@ -549,6 +570,7 @@ async fn handle_use(
     Ok(())
 }
 
+// 处理 `qsw run`：不改动全局环境变量，按需选定账号或浏览器模式单次启动 `qodercli` 并透传退出码
 async fn handle_run(
     cfg: &mut AppConfig,
     client: &QoderClient,
@@ -558,6 +580,7 @@ async fn handle_run(
     args: Vec<String>,
 ) -> Result<()> {
     if browser {
+        // `--browser` 模式下传入 `None`，在子进程中清除 PAT 以使用本地浏览器登录态
         let cli_bin = resolve_cli_bin(&cfg.settings, Region::Auto);
         let code = run_qodercli(&cli_bin, None, &args)?;
         if code != 0 {
@@ -596,6 +619,7 @@ async fn handle_run(
     Ok(())
 }
 
+// 处理 `qsw env`：输出供当前 Shell 求值的环境变量设置或清除语句
 fn handle_env(
     cfg: &AppConfig,
     name: Option<String>,
@@ -614,11 +638,13 @@ fn handle_env(
         return Ok(());
     }
 
+    // 未传别名且未传 `--clear` 时，读取当前 User 级持久令牌用于同步到本终端会话
     let user_tok = read_user_persistent_token().ok().flatten();
     println!("{}", format_env_snippet(user_tok.as_deref(), shell));
     Ok(())
 }
 
+// 处理 `qsw init`：打印 Shell 包装脚本或向 PowerShell Profile 写入同步包装函数
 fn handle_init(shell: ShellKind, install: bool, profile_path: Option<PathBuf>) -> Result<()> {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("qsw"));
     if install {
@@ -637,6 +663,7 @@ fn handle_init(shell: ShellKind, install: bool, profile_path: Option<PathBuf>) -
     Ok(())
 }
 
+// 处理 `qsw lang`：查看或持久化默认界面显示语言
 fn handle_lang(cfg: &mut AppConfig, language: Option<Language>) -> Result<()> {
     match language {
         Some(new_lang) => {
@@ -658,6 +685,7 @@ fn handle_lang(cfg: &mut AppConfig, language: Option<Language>) -> Result<()> {
     Ok(())
 }
 
+// 处理 `qsw status`：汇总当前生效认证源优先级（process_env > user_env > local_browser）与环境变量同步状态
 fn handle_status(cfg: &AppConfig, verify_cli: bool, json_out: bool, lang: Language) -> Result<()> {
     let process_token = read_process_token();
     let user_token = read_user_persistent_token().ok().flatten();
@@ -787,6 +815,7 @@ fn handle_status(cfg: &AppConfig, verify_cli: bool, json_out: bool, lang: Langua
     Ok(())
 }
 
+// 处理 `qsw doctor`：依次检查配置文件、`qodercli` 可用性、双区 OpenAPI 连通性及指定账号的脱敏原始响应
 async fn handle_doctor(
     cfg: &AppConfig,
     client: &QoderClient,

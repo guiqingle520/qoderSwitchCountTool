@@ -1,3 +1,8 @@
+//! 基于 `ratatui` 与 `crossterm` 的交互式终端仪表盘模块。
+//!
+//! 采用事件循环 + 异步通道架构：后台并发刷新任务通过 `tokio::sync::mpsc` 回传结果，
+//! 主循环每 80ms 轮询一次以推进加载动画、自动清理过期 Toast 并响应键盘操作和弹窗输入。
+
 use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
@@ -29,15 +34,19 @@ use crate::models::{
 };
 use crate::store::{add_account, mask_key, next_default_name, remove_account, save_config};
 
+// 顶栏状态同步中的 Braille 点阵旋转动画帧
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// Action requested by the user when exiting the TUI.
+/// 用户退出 TUI 后需要由主程序衔接执行的动作。
+///
+/// 通过退出 TUI 并释放终端控制权后再启动 `qodercli`，可避免两个全屏终端应用抢占键盘/屏幕。
 #[derive(Debug, Clone)]
 pub enum TuiExitAction {
     Quit,
     RunAccount(Box<AccountRecord>),
 }
 
+// 后台异步任务向 TUI 主事件循环发送的更新消息
 #[derive(Debug)]
 enum TuiMessage {
     AccountUpdated {
@@ -47,6 +56,7 @@ enum TuiMessage {
     },
 }
 
+// 新增账号弹窗的焦点输入字段
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AddField {
     Name,
@@ -75,6 +85,7 @@ impl AddField {
     }
 }
 
+// 新增账号弹窗表单状态
 #[derive(Debug, Clone)]
 struct AddModalState {
     name: String,
@@ -98,6 +109,7 @@ impl Default for AddModalState {
     }
 }
 
+// 当前激活的居中弹窗类型
 #[derive(Debug, Clone)]
 enum Modal {
     None,
@@ -105,6 +117,7 @@ enum Modal {
     ConfirmDelete { name: String },
 }
 
+// RAII 终端守卫：进入原始模式与备用屏幕，并在 Drop 时自动还原正常终端与光标
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
@@ -128,6 +141,7 @@ impl Drop for TerminalGuard {
     }
 }
 
+// TUI 应用核心运行时状态容器
 struct TuiApp {
     config: AppConfig,
     lang: Language,
@@ -146,6 +160,7 @@ struct TuiApp {
 }
 
 impl TuiApp {
+    // 根据本地配置初始化快照列表，按默认剩余积分降序排列并选中第一行
     fn new(
         config: AppConfig,
         lang: Language,
@@ -188,6 +203,7 @@ impl TuiApp {
         }
     }
 
+    // 设置底栏临时提示消息（`is_error` 控制文本颜色）
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), is_error, Instant::now()));
     }
@@ -202,6 +218,7 @@ impl TuiApp {
         self.selected_snapshot().map(|s| s.account.name.clone())
     }
 
+    // 重排序或增删账号后，优先按原账号别名恢复光标位置，否则钳制到合法下标
     fn restore_selection(&mut self, preferred_name: Option<&str>) {
         if self.snapshots.is_empty() {
             self.table_state.select(None);
@@ -218,6 +235,7 @@ impl TuiApp {
             .select(Some(current.min(self.snapshots.len() - 1)));
     }
 
+    // 上下移动选中行，`rem_euclid` 保证列表首尾无缝循环跳转
     fn move_selection(&mut self, delta: isize) {
         if self.snapshots.is_empty() {
             self.table_state.select(None);
@@ -229,6 +247,7 @@ impl TuiApp {
         self.table_state.select(Some(next));
     }
 
+    // 触发所有已配置账号的并发刷新
     fn refresh_all(&mut self) {
         if self.snapshots.is_empty() {
             self.set_toast(self.lang.toast_no_accounts_add(), false);
@@ -248,6 +267,7 @@ impl TuiApp {
         self.set_toast(self.lang.toast_refreshing(), false);
     }
 
+    // 为单个账号派生后台异步请求任务，完成后通过 channel 回传结果
     fn spawn_refresh_for(&mut self, account: &AccountRecord) {
         let client = self.client.clone();
         let tx = self.tx.clone();
@@ -262,6 +282,7 @@ impl TuiApp {
         });
     }
 
+    // 消费后台拉取结果：同时使用 `name && key` 匹配以防刷新的同时账号被删除或替换，全部请求结束后统一落盘
     fn apply_update(&mut self, name: &str, key: &str, res: AccountFetchResult) {
         self.in_flight = self.in_flight.saturating_sub(1);
         let selected_before = self.selected_name();
@@ -308,6 +329,7 @@ impl TuiApp {
             }
         }
 
+        // 所有并发请求均已返回时记录刷新时间并保存最新缓存到配置文件
         if self.in_flight == 0 {
             self.last_refresh = Some(now.format("%H:%M:%S").to_string());
             let _ = save_config(&self.config);
@@ -317,6 +339,7 @@ impl TuiApp {
         self.restore_selection(selected_before.as_deref());
     }
 
+    // 同步刷新所有快照上的进程级与 User 级激活标记
     fn update_active_flags(&mut self) {
         for snap in &mut self.snapshots {
             snap.is_active_process = self
@@ -330,6 +353,7 @@ impl TuiApp {
         }
     }
 
+    // 切换全局 User 级 PAT 到指定账号并刷新列表激活指示
     fn switch_to_account(&mut self, name: &str, key: &str) {
         match set_user_persistent_token(key) {
             Ok(()) => {
@@ -347,6 +371,7 @@ impl TuiApp {
         }
     }
 
+    // 选出当前健康且剩余积分最多的账号并切换
     fn switch_best(&mut self) {
         let best = pick_best_account(&self.snapshots).map(|s| {
             (
@@ -369,6 +394,7 @@ impl TuiApp {
         }
     }
 
+    // 清除 User 级 PAT，恢复回退到本地浏览器登录认证
     fn clear_global(&mut self) {
         match clear_user_persistent_token() {
             Ok(()) => {
@@ -382,6 +408,7 @@ impl TuiApp {
         }
     }
 
+    // 循环切换排序方式并保持当前高亮账号不变
     fn cycle_sort(&mut self) {
         let sel = self.selected_name();
         self.sort_by = self.sort_by.next();
@@ -390,6 +417,7 @@ impl TuiApp {
         self.set_toast(self.lang.toast_sorted(self.sort_by), false);
     }
 
+    // 实时切换中英文界面并立即持久化到配置文件
     fn toggle_language(&mut self) {
         self.lang = self.lang.toggle();
         self.config.settings.language = self.lang;
@@ -397,6 +425,7 @@ impl TuiApp {
         self.set_toast(self.lang.toast_lang_toggled(), false);
     }
 
+    // 处理“新增账号”弹窗内的按键输入与保存逻辑
     fn handle_add_modal_key(&mut self, key: KeyEvent) {
         let Modal::Add(ref mut state) = self.modal else {
             return;
@@ -505,6 +534,7 @@ impl TuiApp {
         }
     }
 
+    // 处理“确认删除”弹窗内的按键输入
     fn handle_delete_modal_key(&mut self, key: KeyEvent) {
         let Modal::ConfirmDelete { ref name } = self.modal else {
             return;
@@ -531,12 +561,13 @@ impl TuiApp {
     }
 }
 
-/// Run the interactive TUI dashboard and return any follow-up action (`RunAccount` or `Quit`).
+/// 启动交互式 TUI 面板主循环，并返回退出后需衔接执行的动作（`Quit` 或 `RunAccount`）。
 pub async fn run_tui(
     config: AppConfig,
     client: QoderClient,
     lang: Language,
 ) -> Result<TuiExitAction> {
+    // 挂接 panic hook：确保发生未捕获异常时先还原终端 raw mode 和备用屏幕再输出错误堆栈
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -555,6 +586,7 @@ pub async fn run_tui(
     }
 
     let exit_action = loop {
+        // 先排空所有已到达的异步账号刷新结果
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 TuiMessage::AccountUpdated { name, key, result } => {
@@ -567,6 +599,7 @@ pub async fn run_tui(
             app.spinner_idx = (app.spinner_idx + 1) % SPINNER_FRAMES.len();
         }
 
+        // Toast 消息展示超过 6 秒后自动隐藏
         if let Some((_, _, at)) = &app.toast {
             if at.elapsed() > Duration::from_secs(6) {
                 app.toast = None;
@@ -575,9 +608,10 @@ pub async fn run_tui(
 
         guard.terminal.draw(|f| render_ui(f, &mut app))?;
 
+        // 80ms 事件轮询既能保持键盘响应流畅，又能驱动加载动画平稳刷新
         if event::poll(Duration::from_millis(80))? {
             if let Event::Key(key) = event::read()? {
-                // Critical Windows fix: ignore Release/Repeat key events to avoid double triggers.
+                // Windows 控制台会同时上报 Press / Release / Repeat 事件，必须仅响应 Press 以防止单次按键触发两次操作
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -588,6 +622,7 @@ pub async fn run_tui(
                     break TuiExitAction::Quit;
                 }
 
+                // 若当前打开了模态弹窗，优先把按键分发给对应弹窗处理
                 match app.modal {
                     Modal::Add(_) => {
                         app.handle_add_modal_key(key);
@@ -600,6 +635,7 @@ pub async fn run_tui(
                     Modal::None => {}
                 }
 
+                // 主面板全局快捷键分发
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break TuiExitAction::Quit,
                     KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
@@ -633,10 +669,12 @@ pub async fn run_tui(
         }
     };
 
+    // 显式释放 TerminalGuard 以恢复标准终端，确保后续若需启动 `qodercli` 时终端状态干净
     drop(guard);
     Ok(exit_action)
 }
 
+// 渲染整体四段式纵向布局（顶栏状态、账号表格、选中详情、底栏热键），并在最上层叠加激活中的弹窗
 fn render_ui(f: &mut Frame, app: &mut TuiApp) {
     let area = f.area();
     let chunks = Layout::default()
@@ -661,6 +699,7 @@ fn render_ui(f: &mut Frame, app: &mut TuiApp) {
     }
 }
 
+// 渲染顶栏：展示工具徽标、当前语言、当前生效认证源、总剩余积分、排序模式及同步状态
 fn render_header(f: &mut Frame, area: Rect, app: &TuiApp) {
     let lang = app.lang;
     let has_proc = app.process_token.is_some();
@@ -754,6 +793,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &TuiApp) {
     f.render_widget(p, area);
 }
 
+// 渲染主账号列表表格：按状态图标、进度条色彩阈值和七列宽度约束排版
 fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
     let lang = app.lang;
     let has_proc = app.process_token.is_some();
@@ -904,6 +944,7 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
     f.render_stateful_widget(table, area, &mut app.table_state);
 }
 
+// 渲染底部选中账号详情面板（身份、套餐明细、附加额度桶、端点及错误详情）
 fn render_details(f: &mut Frame, area: Rect, app: &TuiApp) {
     let lang = app.lang;
     let block = Block::default()
@@ -1032,6 +1073,7 @@ fn render_details(f: &mut Frame, area: Rect, app: &TuiApp) {
     f.render_widget(p, area);
 }
 
+// 渲染底栏两行内容：第一行为操作反馈 Toast（或就绪占位），第二行为快捷键提示
 fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
     let lang = app.lang;
     let chunks = Layout::default()
@@ -1059,6 +1101,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
     f.render_widget(Paragraph::new(keys_line), chunks[1]);
 }
 
+// 计算水平按百分比、垂直固定高度的居中矩形区域，用于渲染模态弹窗
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -1079,10 +1122,12 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+// 粗略估算终端字符显示宽度（ASCII 占 1 列，非 ASCII 字符如中文按 2 列计算），用于对齐弹窗表单标签
 fn display_width(s: &str) -> usize {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
+// 渲染“新增账号”弹窗：先用 Clear 清空底层区域，密钥字段以星号遮罩并在焦点字段末尾显示光标
 fn render_add_modal(f: &mut Frame, area: Rect, state: &AddModalState, lang: Language) {
     let popup = centered_rect(72, 13, area);
     f.render_widget(Clear, popup);
@@ -1149,6 +1194,7 @@ fn render_add_modal(f: &mut Frame, area: Rect, state: &AddModalState, lang: Lang
     f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
 }
 
+// 渲染“确认删除”二次确认弹窗
 fn render_delete_modal(f: &mut Frame, area: Rect, name: &str, lang: Language) {
     let popup = centered_rect(54, 7, area);
     f.render_widget(Clear, popup);

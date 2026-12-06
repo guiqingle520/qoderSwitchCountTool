@@ -1,3 +1,7 @@
+//! 核心领域数据模型模块。
+//!
+//! 定义服务区域、积分额度桶、账号持久化记录、全局设置、运行时快照以及排序和最优账号选择逻辑。
+
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -7,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
 
-/// Supported Qoder service regions.
+/// 支持的 Qoder 服务区域。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Region {
@@ -26,7 +30,7 @@ pub enum Region {
 }
 
 impl Region {
-    /// Base OpenAPI URL for concrete regions (Auto defaults to Global).
+    /// 返回具体区域对应的 OpenAPI 基础地址（`Auto` 默认回退到国际版地址）。
     pub fn base_url(&self) -> &'static str {
         match self {
             Region::China => "https://openapi.qoder.com.cn",
@@ -34,7 +38,7 @@ impl Region {
         }
     }
 
-    /// Short uppercase tag for tables and badges.
+    /// 返回用于表格与状态徽章展示的简短大写区域标签。
     pub fn short_tag(&self) -> &'static str {
         match self {
             Region::Auto => "AUTO",
@@ -43,7 +47,7 @@ impl Region {
         }
     }
 
-    /// Cycle through regions in interactive modals.
+    /// 在交互式弹窗中按顺序循环切换服务区域。
     pub fn next(&self) -> Self {
         match self {
             Region::Auto => Region::Global,
@@ -59,46 +63,59 @@ impl fmt::Display for Region {
     }
 }
 
-/// A single credit bucket (plan quota, add-on credits, or organization resource package).
+/// 单个积分额度桶（主套餐额度、加油包或组织资源包）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaBucket {
+    /// 总额度上限。
     pub total: f64,
+    /// 已消耗额度。
     pub used: f64,
+    /// 剩余可用额度。
     pub remaining: f64,
-    /// Usage percentage normalized to `0.0..=100.0`.
+    /// 使用率百分比，已归一化到 `0.0..=100.0`。
     pub percentage: f64,
+    /// 计量单位（缺省时默认为 `"credits"`）。
     #[serde(default = "default_unit")]
     pub unit: String,
+    /// 该额度桶当前是否可用（为 `false` 时不计入总剩余与总容量汇总）。
     #[serde(default = "default_available")]
     pub available: bool,
 }
 
+// serde 默认额度单位（缺失时回退为 `"credits"`）。
 fn default_unit() -> String {
     "credits".to_string()
 }
 
+// serde 默认可用标记（缺失时视为可用）。
 fn default_available() -> bool {
     true
 }
 
-/// Account credit quota and plan usage information.
+/// 账号积分额度与套餐使用汇总信息。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaUsage {
     pub user_id: Option<String>,
     pub user_type: Option<String>,
     pub usage_type: Option<String>,
+    /// 服务端标记的是否已超额状态。
     #[serde(default)]
     pub is_quota_exceeded: bool,
+    /// 当前额度周期到期时间（UTC）。
     pub expires_at: Option<DateTime<Utc>>,
+    /// 个人主套餐额度桶。
     pub plan: Option<QuotaBucket>,
+    /// 额外加油包额度桶。
     pub addon: Option<QuotaBucket>,
+    /// 所属组织资源包额度桶。
     pub org: Option<QuotaBucket>,
 }
 
 impl QuotaUsage {
-    /// Total remaining credits across all available credit buckets.
+    /// 计算所有可用额度桶的剩余积分总和。
     pub fn total_remaining(&self) -> f64 {
         let mut sum = 0.0;
+        // 仅累加处于 available 状态的额度桶，并将异常负值截断为 0.0
         if let Some(p) = &self.plan {
             if p.available {
                 sum += p.remaining.max(0.0);
@@ -117,7 +134,7 @@ impl QuotaUsage {
         sum
     }
 
-    /// Total credit capacity across all available credit buckets.
+    /// 计算所有可用额度桶的总容量之和。
     pub fn total_capacity(&self) -> f64 {
         let mut sum = 0.0;
         if let Some(p) = &self.plan {
@@ -138,7 +155,7 @@ impl QuotaUsage {
         sum
     }
 
-    /// Primary plan usage percentage (`0.0..=100.0`), falling back to aggregate usage.
+    /// 返回主套餐使用率百分比（`0.0..=100.0`）；若无主套餐则回退为总容量使用率。
     pub fn plan_usage_pct(&self) -> f64 {
         if let Some(p) = &self.plan {
             return p.percentage.clamp(0.0, 100.0);
@@ -153,7 +170,7 @@ impl QuotaUsage {
     }
 }
 
-/// Account identity metadata retrieved from `/api/v1/userinfo` or quota payloads.
+/// 从 `/api/v1/userinfo` 或额度响应中解析出的账号身份信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AccountProfile {
     pub username: Option<String>,
@@ -162,15 +179,18 @@ pub struct AccountProfile {
     pub user_type: Option<String>,
 }
 
-/// Persisted account record in local storage.
+/// 持久化保存在本地配置中的单条账号记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub name: String,
     pub key: String,
+    /// 用户显式配置的区域偏好（`auto` / `global` / `cn`）。
     #[serde(default)]
     pub region: Region,
+    /// 最近一次接口探测识别出的实际区域（仅用于加速 `Auto` 模式请求）。
     #[serde(default)]
     pub detected_region: Option<Region>,
+    /// 可选自定义 OpenAPI 基础地址，设置后优先于区域默认端点。
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -185,7 +205,7 @@ pub struct AccountRecord {
 }
 
 impl AccountRecord {
-    /// Returns the resolved region (falling back to detected region when configured as `Auto`).
+    /// 返回解析后的生效区域；当配置为 `Auto` 时优先沿用已探测到的区域。
     pub fn effective_region(&self) -> Region {
         match self.region {
             Region::Auto => self.detected_region.unwrap_or(Region::Auto),
@@ -193,7 +213,7 @@ impl AccountRecord {
         }
     }
 
-    /// Returns the effective endpoint URL for display and diagnostics.
+    /// 返回用于展示和诊断的最终 OpenAPI 端点 URL（移除末尾斜杠）。
     pub fn effective_endpoint(&self) -> String {
         if let Some(url) = &self.base_url {
             url.trim_end_matches('/').to_string()
@@ -203,23 +223,29 @@ impl AccountRecord {
     }
 }
 
-/// Tool-level settings persisted alongside accounts.
+/// 随账号列表一并持久化的工具级全局设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    /// 默认 `qodercli` 命令名或可执行文件路径。
     #[serde(default = "default_cli_bin")]
     pub cli_bin: String,
+    /// 国内版账号可选专用的 `qodercli` 路径。
     #[serde(default)]
     pub cn_cli_bin: Option<String>,
+    /// OpenAPI 请求超时时间（秒）。
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// 界面默认显示语言。
     #[serde(default)]
     pub language: Language,
 }
 
+// 默认 CLI 可执行文件名称
 fn default_cli_bin() -> String {
     "qodercli".to_string()
 }
 
+// 默认网络请求超时（15 秒）
 fn default_timeout_secs() -> u64 {
     15
 }
@@ -235,7 +261,7 @@ impl Default for AppSettings {
     }
 }
 
-/// Root configuration file model.
+/// 根配置文件（`accounts.json`）模型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_version")]
@@ -246,6 +272,7 @@ pub struct AppConfig {
     pub accounts: Vec<AccountRecord>,
 }
 
+// 配置文件 schema 版本号
 fn default_version() -> u32 {
     1
 }
@@ -260,7 +287,7 @@ impl Default for AppConfig {
     }
 }
 
-/// Live fetch state for an account during CLI/TUI refresh.
+/// CLI/TUI 刷新期间单个账号的实时拉取状态。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum FetchState {
     #[default]
@@ -270,7 +297,7 @@ pub enum FetchState {
     Err(String),
 }
 
-/// Runtime account snapshot combining stored record, live status, and active flags.
+/// 运行时账号快照，组合本地记录、实时请求状态以及进程/User 级环境变量激活标记。
 #[derive(Debug, Clone)]
 pub struct AccountSnapshot {
     pub account: AccountRecord,
@@ -280,6 +307,7 @@ pub struct AccountSnapshot {
 }
 
 impl AccountSnapshot {
+    /// 根据账号记录与当前进程级、User 级环境变量令牌构造运行时快照。
     pub fn from_record(
         account: AccountRecord,
         process_token: Option<&str>,
@@ -295,6 +323,7 @@ impl AccountSnapshot {
         }
     }
 
+    /// 判断账号当前是否实际生效：若当前终端存在进程级环境变量覆盖则以进程级为准，否则以 User 级为准。
     pub fn is_active_effective(&self, has_process_override: bool) -> bool {
         if has_process_override {
             self.is_active_process
@@ -303,6 +332,7 @@ impl AccountSnapshot {
         }
     }
 
+    /// 获取缓存额度中的总剩余积分（无缓存时返回 `0.0`）。
     pub fn remaining_credits(&self) -> f64 {
         self.account
             .cached_quota
@@ -311,6 +341,7 @@ impl AccountSnapshot {
             .unwrap_or(0.0)
     }
 
+    /// 获取缓存主套餐额度桶的剩余积分（缺失时返回 `0.0`）。
     pub fn plan_remaining(&self) -> f64 {
         self.account
             .cached_quota
@@ -320,6 +351,7 @@ impl AccountSnapshot {
             .unwrap_or(0.0)
     }
 
+    /// 获取缓存的使用率百分比；无缓存数据时默认返回 `100.0`，以便在使用率升序排序时沉底。
     pub fn usage_pct(&self) -> f64 {
         self.account
             .cached_quota
@@ -329,7 +361,7 @@ impl AccountSnapshot {
     }
 }
 
-/// Sorting mode for account tables and TUI list.
+/// 账号列表与 TUI 面板支持的排序方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum SortBy {
     #[default]
@@ -340,6 +372,7 @@ pub enum SortBy {
 }
 
 impl SortBy {
+    /// 按固定顺序切换到下一种排序模式。
     pub fn next(&self) -> Self {
         match self {
             SortBy::Remaining => SortBy::Name,
@@ -350,15 +383,17 @@ impl SortBy {
     }
 }
 
-/// Sort runtime snapshots in-place according to the requested sort key.
+/// 按指定的排序键对运行时账号快照进行原地排序。
 pub fn sort_snapshots(snapshots: &mut [AccountSnapshot], sort_by: SortBy) {
     snapshots.sort_by(|a, b| match sort_by {
         SortBy::Remaining => {
+            // 拉取失败的账号统一排在健康账号之后
             let a_err = matches!(a.state, FetchState::Err(_));
             let b_err = matches!(b.state, FetchState::Err(_));
             a_err
                 .cmp(&b_err)
                 .then_with(|| {
+                    // 剩余积分降序；若出现 NaN 则视为相等以保证排序安全
                     b.remaining_credits()
                         .partial_cmp(&a.remaining_credits())
                         .unwrap_or(Ordering::Equal)
@@ -371,16 +406,19 @@ pub fn sort_snapshots(snapshots: &mut [AccountSnapshot], sort_by: SortBy) {
             .to_lowercase()
             .cmp(&b.account.name.to_lowercase()),
         SortBy::Usage => {
+            // 拉取失败的账号统一排在后面
             let a_err = matches!(a.state, FetchState::Err(_));
             let b_err = matches!(b.state, FetchState::Err(_));
             a_err
                 .cmp(&b_err)
                 .then_with(|| {
+                    // 主排序：使用率升序
                     a.usage_pct()
                         .partial_cmp(&b.usage_pct())
                         .unwrap_or(Ordering::Equal)
                 })
                 .then_with(|| {
+                    // 次排序：使用率相同时按剩余积分降序
                     b.remaining_credits()
                         .partial_cmp(&a.remaining_credits())
                         .unwrap_or(Ordering::Equal)
@@ -400,10 +438,11 @@ pub fn sort_snapshots(snapshots: &mut [AccountSnapshot], sort_by: SortBy) {
     });
 }
 
-/// Select the healthy, non-exceeded account with the highest total remaining credits.
+/// 从账号快照列表中选出健康、未超额且剩余积分最多的最优账号。
 pub fn pick_best_account(accounts: &[AccountSnapshot]) -> Option<&AccountSnapshot> {
     accounts
         .iter()
+        // 排除本次刷新报错的账号，以及无缓存额度或已被服务端标记为超额的账号
         .filter(|snap| !matches!(snap.state, FetchState::Err(_)))
         .filter(|snap| {
             snap.account
@@ -411,6 +450,7 @@ pub fn pick_best_account(accounts: &[AccountSnapshot]) -> Option<&AccountSnapsho
                 .as_ref()
                 .is_some_and(|q| !q.is_quota_exceeded)
         })
+        // 按三级优先级选优：总剩余积分最多 -> 主套餐剩余最多 -> 账号名称字母序靠前
         .max_by(|a, b| {
             a.remaining_credits()
                 .partial_cmp(&b.remaining_credits())
@@ -420,7 +460,7 @@ pub fn pick_best_account(accounts: &[AccountSnapshot]) -> Option<&AccountSnapsho
                         .partial_cmp(&b.plan_remaining())
                         .unwrap_or(Ordering::Equal)
                 })
-                // Reverse name tie-break so max_by picks alphabetically earliest
+                // 因为 max_by 取最大元素，所以此处反向比较名称，确保同分时选中字母序更靠前的账号
                 .then_with(|| b.account.name.to_lowercase().cmp(&a.account.name.to_lowercase()))
         })
 }

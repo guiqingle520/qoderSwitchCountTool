@@ -1,3 +1,8 @@
+//! 命令行参数与子命令定义模块。
+//!
+//! 基于 `clap` 派生宏定义 `qsw` 的全局选项与全部子命令。
+//! 注意：结构体、枚举变体及字段上的 `///` 文档注释会直接被 `clap` 用作 `--help` 帮助输出，请保持原样。
+
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -23,6 +28,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    // === 交互面板与账号列表查询 ===
     /// Launch the interactive terminal dashboard (default when no subcommand is passed)
     Tui,
 
@@ -42,6 +48,7 @@ pub enum Commands {
         sort: SortBy,
     },
 
+    // === 账号管理与批量导入 ===
     /// Add a new Qoder Personal Access Token (PAT) account
     Add {
         /// Alias name for this account (defaults to acc-N if omitted)
@@ -131,6 +138,7 @@ pub enum Commands {
         note: Option<String>,
     },
 
+    // === 账号切换与启动 qodercli ===
     /// Switch global User QODER_PERSONAL_ACCESS_TOKEN to an account
     #[command(visible_alias = "switch")]
     Use {
@@ -167,6 +175,7 @@ pub enum Commands {
         args: Vec<String>,
     },
 
+    // === Shell 集成与环境状态诊断 ===
     /// Print shell statement to set/clear QODER_PERSONAL_ACCESS_TOKEN in the current shell
     Env {
         /// Account alias name (omit when using --clear)
@@ -218,6 +227,7 @@ pub enum Commands {
         raw: bool,
     },
 
+    // === 界面语言设置 ===
     /// Get or persist default UI language (`zh` / `en`)
     Lang {
         /// Language to save (`zh` or `en`); omit to show current language

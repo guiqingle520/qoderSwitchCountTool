@@ -1,3 +1,8 @@
+//! CLI 输出格式化与表格/JSON 渲染模块。
+//!
+//! 负责积分千位分隔格式化、进度条（纯文本与 ANSI 彩色）生成、到期时间本地化拼接、
+//! `qsw ls` 彩色终端表格渲染以及脱敏 JSON 输出。
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use comfy_table::presets::UTF8_FULL;
@@ -9,7 +14,7 @@ use crate::i18n::Language;
 use crate::models::{AccountSnapshot, FetchState, QuotaBucket};
 use crate::store::mask_key;
 
-/// Format a floating-point credit number with thousands separators.
+/// 将浮点积分值格式化为带千位逗号的字符串（非有限或负值归零；接近整数时省略小数，否则保留 1 位小数）。
 pub fn format_credits(val: f64) -> String {
     let clamped = if val.is_finite() { val.max(0.0) } else { 0.0 };
     if (clamped - clamped.round()).abs() < 0.05 {
@@ -22,6 +27,7 @@ pub fn format_credits(val: f64) -> String {
     }
 }
 
+// 为整数添加千位分隔逗号
 fn format_with_commas(n: i64) -> String {
     let sign = if n < 0 { "-" } else { "" };
     let digits = n.unsigned_abs().to_string();
@@ -36,7 +42,7 @@ fn format_with_commas(n: i64) -> String {
     format!("{sign}{formatted}")
 }
 
-/// Render a plain Unicode progress bar without ANSI colors (for TUI or plain logs).
+/// 渲染不带 ANSI 转义色的纯 Unicode 进度条（供 TUI 组件或纯文本日志使用）。
 pub fn render_bar_plain(pct: f64, width: usize) -> String {
     let clamped = pct.clamp(0.0, 100.0);
     let filled = ((clamped / 100.0) * (width as f64)).round() as usize;
@@ -45,7 +51,7 @@ pub fn render_bar_plain(pct: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
-/// Render an ANSI-colored progress bar matching Qoder CLI's 80% / 95% thresholds.
+/// 渲染带 ANSI 颜色的进度条（对齐 Qoder CLI 80% 黄色预警 / 95% 红色告警阈值）。
 pub fn render_bar_ansi(pct: f64, width: usize) -> String {
     let plain = render_bar_plain(pct, width);
     if pct >= 95.0 {
@@ -57,7 +63,7 @@ pub fn render_bar_ansi(pct: f64, width: usize) -> String {
     }
 }
 
-/// Format an optional UTC expiration timestamp as `YYYY-MM-DD (Nd)` or localized expired label.
+/// 将可选 UTC 到期时间格式化为 `YYYY-MM-DD (剩余天数/已过期)` 文本。
 pub fn format_expiry(dt: Option<DateTime<Utc>>, lang: Language) -> String {
     let Some(exp) = dt else {
         return "-".to_string();
@@ -74,7 +80,7 @@ pub fn format_expiry(dt: Option<DateTime<Utc>>, lang: Language) -> String {
     }
 }
 
-/// Summarize optional Add-on and Org Resource Package buckets concisely.
+/// 简明汇总可选的加油包与组织资源包额度（仅展示可用且非空包）。
 pub fn format_extra_buckets(
     addon: Option<&QuotaBucket>,
     org: Option<&QuotaBucket>,
@@ -104,7 +110,7 @@ pub fn format_extra_buckets(
     }
 }
 
-/// Render the multi-account credit table and summary footer.
+/// 渲染 `qsw ls` 多账号积分表格及底部环境变量同步摘要。
 pub fn render_accounts_table(
     snapshots: &[AccountSnapshot],
     has_process_override: bool,
@@ -126,6 +132,7 @@ pub fn render_accounts_table(
 
     for snap in snapshots {
         let active_eff = snap.is_active_effective(has_process_override);
+        // 状态列标记含义：`*` 当前生效，`U` User 级持久生效但被当前进程覆盖，`!` 接口异常，`~` 配额已超限
         let (st_text, st_color) = match &snap.state {
             FetchState::Err(_) => {
                 err_count += 1;
@@ -151,6 +158,7 @@ pub fn render_accounts_table(
             crate::models::Region::Auto => Cell::new(reg_tag).fg(Color::DarkGrey),
         };
 
+        // 账号身份展示优先级：邮箱 -> 用户名 -> 脱敏密钥
         let identity = snap
             .account
             .cached_profile
@@ -247,6 +255,7 @@ pub fn render_accounts_table(
     out.push_str(&table.to_string());
     out.push('\n');
 
+    // 汇总当前进程级与 User 级环境变量的匹配与同步状态
     let active_summary = match (process_token, user_token, lang) {
         (Some(p), Some(u), Language::Zh) if p == u => {
             let name = snapshots
@@ -332,6 +341,7 @@ pub fn render_accounts_table(
     out
 }
 
+// `qsw ls --json` 单条账号序列化视图（仅输出脱敏密钥）
 #[derive(Serialize)]
 struct JsonAccountView<'a> {
     name: &'a str,
@@ -350,6 +360,7 @@ struct JsonAccountView<'a> {
     total_remaining: f64,
 }
 
+// `qsw ls --json` 顶层序列化结构
 #[derive(Serialize)]
 struct JsonListOutput<'a> {
     total_accounts: usize,
@@ -357,7 +368,7 @@ struct JsonListOutput<'a> {
     accounts: Vec<JsonAccountView<'a>>,
 }
 
-/// Serialize accounts with masked keys into formatted JSON.
+/// 将账号快照列表序列化为带密钥脱敏的格式化 JSON 字符串。
 pub fn render_accounts_json(
     snapshots: &[AccountSnapshot],
     has_process_override: bool,

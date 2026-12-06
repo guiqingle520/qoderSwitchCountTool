@@ -1,3 +1,8 @@
+//! 本地配置存储与账号管理模块。
+//!
+//! 负责 `accounts.json` 的路径解析、原子写入持久化、敏感密钥脱敏、
+//! 账号增删改查以及多格式批量导入文件解析。
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,7 +11,7 @@ use serde::Deserialize;
 
 use crate::models::{AccountRecord, AppConfig, Region};
 
-/// Resolve the directory holding qsw configuration (`QSW_CONFIG_DIR` or user config dir).
+/// 解析保存 `qsw` 配置的目录（优先读取环境变量 `QSW_CONFIG_DIR`，否则使用系统配置目录）。
 pub fn config_dir() -> Result<PathBuf> {
     if let Ok(custom) = std::env::var("QSW_CONFIG_DIR") {
         let trimmed = custom.trim();
@@ -18,18 +23,18 @@ pub fn config_dir() -> Result<PathBuf> {
     Ok(base.join("qoder-switch"))
 }
 
-/// Resolve the full path to `accounts.json`.
+/// 解析默认配置文件 `accounts.json` 的完整路径。
 pub fn config_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("accounts.json"))
 }
 
-/// Load configuration from the default path, returning an empty config if it does not exist.
+/// 从默认路径加载配置；若文件不存在或为空则返回默认空配置。
 pub fn load_config() -> Result<AppConfig> {
     let path = config_path()?;
     load_config_from(&path)
 }
 
-/// Load configuration from a specific path.
+/// 从指定路径加载配置；若文件不存在或内容为空白则返回默认配置。
 pub fn load_config_from(path: &Path) -> Result<AppConfig> {
     if !path.exists() {
         return Ok(AppConfig::default());
@@ -44,13 +49,13 @@ pub fn load_config_from(path: &Path) -> Result<AppConfig> {
     Ok(cfg)
 }
 
-/// Save configuration atomically to the default path.
+/// 将配置原子性写入默认路径。
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
     let path = config_path()?;
     save_config_to(&path, cfg)
 }
 
-/// Save configuration atomically to a specific path.
+/// 将配置以临时文件原子替换的方式写入指定路径，避免异常中断损坏原文件。
 pub fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -69,6 +74,7 @@ pub fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
     fs::write(&tmp_path, payload.as_bytes())
         .with_context(|| format!("Failed to write temporary config {}", tmp_path.display()))?;
 
+    // 在类 Unix 平台上限制配置文件权限为仅当前用户可读写（0o600），保护明文 PAT 密钥
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -76,6 +82,7 @@ pub fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
         let _ = fs::set_permissions(&tmp_path, perms);
     }
 
+    // Windows 下当目标文件已存在时 `fs::rename` 可能失败，因此回退为先删除旧文件再重命名
     if let Err(err) = fs::rename(&tmp_path, path) {
         if path.exists() {
             fs::remove_file(path)
@@ -101,23 +108,27 @@ pub fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-/// Mask an API/PAT key safely for terminal and JSON display.
+/// 对 API/PAT 密钥进行安全脱敏，以便在终端表格和 JSON 输出中展示。
 pub fn mask_key(key: &str) -> String {
+    // 按 Unicode 字符而非字节切片，避免包含非 ASCII 字符时在多字节边界 panic
     let chars: Vec<char> = key.chars().collect();
     let len = chars.len();
     if len >= 14 {
+        // 长密钥保留前 6 位与后 4 位
         let prefix: String = chars[..6].iter().collect();
         let suffix: String = chars[len - 4..].iter().collect();
         format!("{prefix}...{suffix}")
     } else if len >= 6 {
+        // 中等长度仅保留前 3 位
         let prefix: String = chars[..3].iter().collect();
         format!("{prefix}***")
     } else {
+        // 极短密钥全部隐藏
         "****".to_string()
     }
 }
 
-/// Find an account by name, preferring exact match then case-insensitive match.
+/// 按名称查找账号（优先精确匹配，其次大小写不敏感匹配）。
 pub fn find_account<'a>(cfg: &'a AppConfig, name: &str) -> Option<&'a AccountRecord> {
     if let Some(exact) = cfg.accounts.iter().find(|a| a.name == name) {
         return Some(exact);
@@ -128,7 +139,7 @@ pub fn find_account<'a>(cfg: &'a AppConfig, name: &str) -> Option<&'a AccountRec
         .find(|a| a.name.to_lowercase() == needle)
 }
 
-/// Find a mutable account by name, preferring exact match then case-insensitive match.
+/// 按名称查找可变账号引用（优先精确匹配，其次大小写不敏感匹配）。
 pub fn find_account_mut<'a>(cfg: &'a mut AppConfig, name: &str) -> Option<&'a mut AccountRecord> {
     if let Some(idx) = cfg.accounts.iter().position(|a| a.name == name) {
         return cfg.accounts.get_mut(idx);
@@ -141,12 +152,12 @@ pub fn find_account_mut<'a>(cfg: &'a mut AppConfig, name: &str) -> Option<&'a mu
     cfg.accounts.get_mut(idx)
 }
 
-/// Find an account by exact key match.
+/// 按密钥值精确匹配查找账号。
 pub fn find_by_key<'a>(cfg: &'a AppConfig, key: &str) -> Option<&'a AccountRecord> {
     cfg.accounts.iter().find(|a| a.key == key)
 }
 
-/// Add or overwrite an account record.
+/// 添加新账号或在开启 `force` 时覆盖同名账号。
 pub fn add_account(cfg: &mut AppConfig, record: AccountRecord, force: bool) -> Result<()> {
     let name_trimmed = record.name.trim();
     if name_trimmed.is_empty() {
@@ -156,6 +167,7 @@ pub fn add_account(cfg: &mut AppConfig, record: AccountRecord, force: bool) -> R
         bail!("Account key cannot be empty");
     }
 
+    // 大小写不敏感检查同名冲突
     let needle = name_trimmed.to_lowercase();
     let existing_name_idx = cfg
         .accounts
@@ -184,6 +196,7 @@ pub fn add_account(cfg: &mut AppConfig, record: AccountRecord, force: bool) -> R
         return Ok(());
     }
 
+    // 检查是否与其他账号绑定了相同密钥（非 `--force` 时拒绝重复保存）
     if let Some(dup_key) = cfg
         .accounts
         .iter()
@@ -201,7 +214,7 @@ pub fn add_account(cfg: &mut AppConfig, record: AccountRecord, force: bool) -> R
     Ok(())
 }
 
-/// Remove an account by name.
+/// 按名称移除已保存账号（优先精确匹配，再大小写不敏感匹配）并返回被移除的记录。
 pub fn remove_account(cfg: &mut AppConfig, name: &str) -> Result<AccountRecord> {
     let exact = cfg.accounts.iter().position(|a| a.name == name);
     let idx = match exact {
@@ -217,7 +230,7 @@ pub fn remove_account(cfg: &mut AppConfig, name: &str) -> Result<AccountRecord> 
     Ok(cfg.accounts.remove(idx))
 }
 
-/// Rename an existing account, rejecting collisions with other accounts.
+/// 重命名已有账号，若新名称与其他账号冲突（大小写不敏感）则报错。
 pub fn rename_account(cfg: &mut AppConfig, old_name: &str, new_name: &str) -> Result<()> {
     let new_trimmed = new_name.trim();
     if new_trimmed.is_empty() {
@@ -250,7 +263,7 @@ pub fn rename_account(cfg: &mut AppConfig, old_name: &str, new_name: &str) -> Re
     Ok(())
 }
 
-/// Generate the next unused `acc-N` default account name.
+/// 生成下一个未被占用的默认账号别名（`acc-N`）。
 pub fn next_default_name(cfg: &AppConfig) -> String {
     let mut n = cfg.accounts.len() + 1;
     loop {
@@ -262,7 +275,7 @@ pub fn next_default_name(cfg: &AppConfig) -> String {
     }
 }
 
-/// Parsed entry from batch import file.
+/// 从批量导入文件中解析出的单条账号条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportEntry {
     pub name: Option<String>,
@@ -271,6 +284,7 @@ pub struct ImportEntry {
     pub note: Option<String>,
 }
 
+// JSON 数组导入时支持纯字符串或包含常见密钥别名字段的对象
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum JsonImportItem {
@@ -285,6 +299,7 @@ enum JsonImportItem {
     },
 }
 
+// 解析逗号分隔文本行中的区域别名
 fn parse_region_str(s: &str) -> Result<Region> {
     match s.trim().to_lowercase().as_str() {
         "auto" | "" => Ok(Region::Auto),
@@ -294,13 +309,15 @@ fn parse_region_str(s: &str) -> Result<Region> {
     }
 }
 
-/// Parse batch import content supporting JSON arrays and line-based key formats.
+/// 解析批量导入内容，兼容 JSON 数组以及按行分隔的文本格式。
 pub fn parse_import_content(content: &str) -> Result<Vec<ImportEntry>> {
+    // 剥离 Windows 编辑器常见的 UTF-8 BOM 头
     let clean = content.trim_start_matches('\u{feff}').trim();
     if clean.is_empty() {
         return Ok(Vec::new());
     }
 
+    // 以 `[` 开头时按 JSON 数组解析
     if clean.starts_with('[') {
         let items: Vec<JsonImportItem> =
             serde_json::from_str(clean).context("Failed to parse JSON import array")?;
@@ -354,6 +371,7 @@ pub fn parse_import_content(content: &str) -> Result<Vec<ImportEntry>> {
         return Ok(entries);
     }
 
+    // 逐行解析纯文本或逗号分隔格式，支持 `#` / `//` 注释行
     let mut entries = Vec::new();
     for (line_idx, raw_line) in clean.lines().enumerate() {
         let line = raw_line.trim();
@@ -362,6 +380,7 @@ pub fn parse_import_content(content: &str) -> Result<Vec<ImportEntry>> {
         }
 
         if line.contains(',') {
+            // 逗号分隔格式：`name,key[,region[,note]]`，最多拆分为 4 段以保留备注里的逗号
             let parts: Vec<&str> = line.splitn(4, ',').map(str::trim).collect();
             let name = (!parts[0].is_empty()).then(|| parts[0].to_string());
             let key = parts.get(1).copied().unwrap_or("").trim().to_string();
@@ -387,6 +406,7 @@ pub fn parse_import_content(content: &str) -> Result<Vec<ImportEntry>> {
                 note,
             });
         } else if let Some((left, right)) = line.split_once('=') {
+            // 键值对格式：`name=key`
             let name = left.trim();
             let key = right.trim();
             if key.is_empty() {
@@ -399,6 +419,7 @@ pub fn parse_import_content(content: &str) -> Result<Vec<ImportEntry>> {
                 note: None,
             });
         } else {
+            // 纯密钥行：`key`
             entries.push(ImportEntry {
                 name: None,
                 key: line.to_string(),
