@@ -106,19 +106,7 @@ impl Language {
         }
     }
 
-    /// 返回当前语言下的服务区域显示标签。
-    pub fn region_label(self, region: Region) -> &'static str {
-        match (self, region) {
-            (Language::Zh, Region::Auto) => "自动 (Auto)",
-            (Language::Zh, Region::Global) => "国际版 (Global)",
-            (Language::Zh, Region::China) => "国内版 (China)",
-            (Language::En, Region::Auto) => "Auto",
-            (Language::En, Region::Global) => "Global",
-            (Language::En, Region::China) => "China",
-        }
-    }
-
-    /// 返回 CLI `qsw ls` 与 TUI 账号表共用的七列表头。
+    /// 返回 CLI `qsw ls` 使用的七列表头。
     pub fn table_headers(self) -> [&'static str; 7] {
         match self {
             Language::Zh => [
@@ -209,26 +197,577 @@ impl Language {
 
     // === TUI 顶栏、面板标题与激活状态标签 ===
 
-    pub fn tui_header_title(self) -> &'static str {
-        match self {
-            Language::Zh => " Qoder CLI 账号与积分 ",
-            Language::En => " Qoder CLI Accounts & Credits ",
-        }
-    }
-
-    pub fn tui_tabs_title(self) -> &'static str {
-        match self {
-            Language::Zh => " 区域页签 (Tab / ←→ / 1-2 切换) ",
-            Language::En => " Region Tabs (Tab / ←→ / 1-2) ",
-        }
-    }
-
     pub fn tui_tab_name(self, region: Region) -> &'static str {
         match (self, region) {
             (Language::Zh, Region::China) => "Qoder CN (国内版)",
             (Language::Zh, _) => "Qoder (国际版)",
             (Language::En, Region::China) => "Qoder CN",
             (Language::En, _) => "Qoder Global",
+        }
+    }
+
+    pub fn tui_tab_short_name(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::China) => "国内版 CN",
+            (Language::Zh, _) => "国际版 Global",
+            (Language::En, Region::China) => "China",
+            (Language::En, _) => "Global",
+        }
+    }
+
+    pub fn tui_accounts_panel_title(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::China) => "Qoder CN 国内版账号",
+            (Language::Zh, _) => "Qoder 国际版账号",
+            (Language::En, Region::China) => "Qoder CN Accounts",
+            (Language::En, _) => "Qoder Global Accounts",
+        }
+    }
+
+    pub fn tui_active_short(self) -> &'static str {
+        match self {
+            Language::Zh => "生效",
+            Language::En => "Active",
+        }
+    }
+
+    pub fn tui_healthy_label(self) -> &'static str {
+        match self {
+            Language::Zh => "健康",
+            Language::En => "OK",
+        }
+    }
+
+    pub fn tui_rem_short_label(self) -> &'static str {
+        match self {
+            Language::Zh => "总剩余",
+            Language::En => "Rem",
+        }
+    }
+
+    pub fn tui_sort_short_label(self) -> &'static str {
+        match self {
+            Language::Zh => "排序",
+            Language::En => "Sort",
+        }
+    }
+
+    pub fn tui_table_headers_wide(self) -> [&'static str; 5] {
+        match self {
+            Language::Zh => ["", "账号", "身份", "套餐额度", "附加 / 到期"],
+            Language::En => ["", "Account", "Identity", "Plan Credits", "Extra / Exp"],
+        }
+    }
+
+    pub fn tui_table_headers_compact(self) -> [&'static str; 4] {
+        match self {
+            Language::Zh => ["", "账号", "套餐额度", "附加 / 到期"],
+            Language::En => ["", "Account", "Plan Credits", "Extra / Exp"],
+        }
+    }
+
+    pub fn tui_inspector_title(self) -> &'static str {
+        match self {
+            Language::Zh => "账号详情",
+            Language::En => "Inspector",
+        }
+    }
+
+    pub fn tui_inspector_compact_title(self, name: &str) -> String {
+        match self {
+            Language::Zh => format!("详情 · {name}"),
+            Language::En => format!("Inspector · {name}"),
+        }
+    }
+
+    pub fn tui_status_active_synced(self) -> &'static str {
+        match self {
+            Language::Zh => "当前生效 · 已同步",
+            Language::En => "Active · Synced",
+        }
+    }
+
+    pub fn tui_status_active_override(self) -> &'static str {
+        match self {
+            Language::Zh => "当前生效 · 进程覆盖",
+            Language::En => "Active · Process Override",
+        }
+    }
+
+    pub fn tui_status_user_env(self) -> &'static str {
+        match self {
+            Language::Zh => "User 环境变量",
+            Language::En => "User Env",
+        }
+    }
+
+    pub fn tui_status_inactive(self) -> &'static str {
+        match self {
+            Language::Zh => "未激活",
+            Language::En => "Inactive",
+        }
+    }
+
+    pub fn tui_status_error(self) -> &'static str {
+        match self {
+            Language::Zh => "接口异常",
+            Language::En => "Endpoint Error",
+        }
+    }
+
+    pub fn tui_credits_rem_suffix(self) -> &'static str {
+        match self {
+            Language::Zh => "剩余积分",
+            Language::En => "credits rem",
+        }
+    }
+
+    pub fn tui_bucket_plan(self) -> &'static str {
+        match self {
+            Language::Zh => "主套餐",
+            Language::En => "Plan",
+        }
+    }
+
+    pub fn tui_bucket_addon(self) -> &'static str {
+        match self {
+            Language::Zh => "加油包",
+            Language::En => "Add-on",
+        }
+    }
+
+    pub fn tui_bucket_org(self) -> &'static str {
+        match self {
+            Language::Zh => "组织包",
+            Language::En => "Org",
+        }
+    }
+
+    pub fn tui_bucket_expires(self) -> &'static str {
+        match self {
+            Language::Zh => "周期到期",
+            Language::En => "Expires",
+        }
+    }
+
+    pub fn tui_meta_token(self) -> &'static str {
+        match self {
+            Language::Zh => "密钥",
+            Language::En => "Token",
+        }
+    }
+
+    pub fn tui_meta_env(self) -> &'static str {
+        match self {
+            Language::Zh => "变量",
+            Language::En => "Env Var",
+        }
+    }
+
+    pub fn tui_meta_cli(self) -> &'static str {
+        "CLI"
+    }
+
+    pub fn tui_meta_endpoint(self) -> &'static str {
+        match self {
+            Language::Zh => "端点",
+            Language::En => "Endpoint",
+        }
+    }
+
+    pub fn tui_meta_checked(self) -> &'static str {
+        match self {
+            Language::Zh => "刷新",
+            Language::En => "Checked",
+        }
+    }
+
+    pub fn tui_meta_note(self) -> &'static str {
+        match self {
+            Language::Zh => "备注",
+            Language::En => "Note",
+        }
+    }
+
+    pub fn tui_doctor_tip(self, name: &str) -> String {
+        match self {
+            Language::Zh => format!("排查：qsw doctor {name} --raw"),
+            Language::En => format!("Tip: qsw doctor {name} --raw"),
+        }
+    }
+
+    pub fn tui_idle_hint(self, cli_bin: &str) -> String {
+        let bin_name = cli_bin_basename(cli_bin);
+        match self {
+            Language::Zh => format!("Enter 设为当前区全局 PAT · x 选择目录启动 {bin_name} · ? 查看全部快捷键"),
+            Language::En => format!("Enter to switch PAT · x to launch {bin_name} in folder · ? for all shortcuts"),
+        }
+    }
+
+    pub fn tui_key_switch(self) -> &'static str {
+        match self {
+            Language::Zh => "切换",
+            Language::En => "Switch",
+        }
+    }
+
+    pub fn tui_key_run(self) -> &'static str {
+        match self {
+            Language::Zh => "启动",
+            Language::En => "Run",
+        }
+    }
+
+    pub fn tui_key_best(self) -> &'static str {
+        match self {
+            Language::Zh => "最优",
+            Language::En => "Best",
+        }
+    }
+
+    pub fn tui_key_refresh(self) -> &'static str {
+        match self {
+            Language::Zh => "刷新",
+            Language::En => "Refresh",
+        }
+    }
+
+    pub fn tui_key_add(self) -> &'static str {
+        match self {
+            Language::Zh => "新增",
+            Language::En => "Add",
+        }
+    }
+
+    pub fn tui_key_del(self) -> &'static str {
+        match self {
+            Language::Zh => "删除",
+            Language::En => "Del",
+        }
+    }
+
+    pub fn tui_key_sort(self) -> &'static str {
+        match self {
+            Language::Zh => "排序",
+            Language::En => "Sort",
+        }
+    }
+
+    pub fn tui_key_tab(self) -> &'static str {
+        match self {
+            Language::Zh => "切区",
+            Language::En => "Tab",
+        }
+    }
+
+    pub fn tui_key_help(self) -> &'static str {
+        match self {
+            Language::Zh => "帮助",
+            Language::En => "Help",
+        }
+    }
+
+    pub fn tui_key_quit(self) -> &'static str {
+        match self {
+            Language::Zh => "退出",
+            Language::En => "Quit",
+        }
+    }
+
+    pub fn modal_add_esc_hint(self) -> &'static str {
+        match self {
+            Language::Zh => "Esc 取消",
+            Language::En => "Esc Cancel",
+        }
+    }
+
+    pub fn modal_add_reveal_hint(self, revealed: bool) -> &'static str {
+        match (self, revealed) {
+            (Language::Zh, true) => "Ctrl+R 隐藏",
+            (Language::Zh, false) => "Ctrl+R 显示",
+            (Language::En, true) => "Ctrl+R Hide",
+            (Language::En, false) => "Ctrl+R Reveal",
+        }
+    }
+
+    pub fn modal_add_note_placeholder(self) -> &'static str {
+        match self {
+            Language::Zh => "(可选，如：项目主力池)",
+            Language::En => "(optional note)",
+        }
+    }
+
+    pub fn modal_add_region_short(self, region: Region) -> &'static str {
+        match (self, region) {
+            (Language::Zh, Region::Auto) => "自动",
+            (Language::Zh, Region::Global) => "国际版",
+            (Language::Zh, Region::China) => "国内版",
+            (Language::En, Region::Auto) => "Auto",
+            (Language::En, Region::Global) => "Global",
+            (Language::En, Region::China) => "China",
+        }
+    }
+
+    pub fn modal_add_key_switch(self) -> &'static str {
+        match self {
+            Language::Zh => "切字段",
+            Language::En => "Next",
+        }
+    }
+
+    pub fn modal_add_key_region(self) -> &'static str {
+        match self {
+            Language::Zh => "选区域",
+            Language::En => "Region",
+        }
+    }
+
+    pub fn modal_add_key_paste(self) -> &'static str {
+        match self {
+            Language::Zh => "粘贴",
+            Language::En => "Paste",
+        }
+    }
+
+    pub fn modal_add_key_save(self) -> &'static str {
+        match self {
+            Language::Zh => "保存",
+            Language::En => "Save",
+        }
+    }
+
+    pub fn modal_del_active_warning(self) -> &'static str {
+        match self {
+            Language::Zh => "该账号当前正在环境变量中生效，删除不会自动清除系统变量。",
+            Language::En => "This account is currently active in env; deleting it will not clear the env var.",
+        }
+    }
+
+    pub fn modal_del_confirm_label(self) -> &'static str {
+        match self {
+            Language::Zh => "确认删除",
+            Language::En => "Delete",
+        }
+    }
+
+    pub fn modal_del_cancel_label(self) -> &'static str {
+        match self {
+            Language::Zh => "取消",
+            Language::En => "Cancel",
+        }
+    }
+
+    pub fn modal_run_dir_picker_badge(self) -> &'static str {
+        match self {
+            Language::Zh => "Ctrl+O 系统选择器",
+            Language::En => "Ctrl+O System Picker",
+        }
+    }
+
+    pub fn modal_run_dir_paste_badge(self) -> &'static str {
+        match self {
+            Language::Zh => "Ctrl+V 替换粘贴",
+            Language::En => "Ctrl+V Replace Paste",
+        }
+    }
+
+    pub fn modal_run_dir_key_focus(self) -> &'static str {
+        match self {
+            Language::Zh => "切区",
+            Language::En => "Pane",
+        }
+    }
+
+    pub fn modal_run_dir_key_move(self) -> &'static str {
+        match self {
+            Language::Zh => "选择",
+            Language::En => "Move",
+        }
+    }
+
+    pub fn modal_run_dir_key_nav(self) -> &'static str {
+        match self {
+            Language::Zh => "进入/上级",
+            Language::En => "Open/Up",
+        }
+    }
+
+    pub fn modal_run_dir_key_launch(self) -> &'static str {
+        match self {
+            Language::Zh => "启动/进入",
+            Language::En => "Launch/Open",
+        }
+    }
+
+    pub fn modal_run_dir_key_cancel(self) -> &'static str {
+        match self {
+            Language::Zh => "取消",
+            Language::En => "Cancel",
+        }
+    }
+
+    pub fn modal_help_title(self) -> &'static str {
+        match self {
+            Language::Zh => "? 快捷键与状态图例",
+            Language::En => "? Keyboard Shortcuts & Legend",
+        }
+    }
+
+    pub fn modal_help_close_hint(self) -> &'static str {
+        match self {
+            Language::Zh => "? / Esc 关闭",
+            Language::En => "? / Esc Close",
+        }
+    }
+
+    pub fn modal_help_sec_nav(self) -> &'static str {
+        match self {
+            Language::Zh => "导航与视图",
+            Language::En => "Navigation",
+        }
+    }
+
+    pub fn modal_help_sec_acct(self) -> &'static str {
+        match self {
+            Language::Zh => "账号管理",
+            Language::En => "Account Actions",
+        }
+    }
+
+    pub fn modal_help_sec_switch(self) -> &'static str {
+        match self {
+            Language::Zh => "切换与运行",
+            Language::En => "Switch & Launch",
+        }
+    }
+
+    pub fn modal_help_sec_legend(self) -> &'static str {
+        match self {
+            Language::Zh => "状态符号图例",
+            Language::En => "Status Legend",
+        }
+    }
+
+    pub fn modal_help_nav_tabs(self) -> &'static str {
+        match self {
+            Language::Zh => "切换国际/国内页签",
+            Language::En => "Switch region tab",
+        }
+    }
+
+    pub fn modal_help_nav_move(self) -> &'static str {
+        match self {
+            Language::Zh => "移动选中账号",
+            Language::En => "Move selection",
+        }
+    }
+
+    pub fn modal_help_nav_sort(self) -> &'static str {
+        match self {
+            Language::Zh => "循环切换排序",
+            Language::En => "Cycle sort order",
+        }
+    }
+
+    pub fn modal_help_nav_lang(self) -> &'static str {
+        match self {
+            Language::Zh => "切换中文 / EN",
+            Language::En => "Toggle ZH / EN",
+        }
+    }
+
+    pub fn modal_help_acct_add(self) -> &'static str {
+        match self {
+            Language::Zh => "新增 PAT 账号",
+            Language::En => "Add PAT account",
+        }
+    }
+
+    pub fn modal_help_acct_del(self) -> &'static str {
+        match self {
+            Language::Zh => "删除选中账号",
+            Language::En => "Delete account",
+        }
+    }
+
+    pub fn modal_help_acct_refresh(self) -> &'static str {
+        match self {
+            Language::Zh => "并发刷新全部积分",
+            Language::En => "Refresh all credits",
+        }
+    }
+
+    pub fn modal_help_sw_enter(self) -> &'static str {
+        match self {
+            Language::Zh => "设为本区全局 PAT",
+            Language::En => "Switch region PAT",
+        }
+    }
+
+    pub fn modal_help_sw_best(self) -> &'static str {
+        match self {
+            Language::Zh => "自动切换最多积分",
+            Language::En => "Switch best account",
+        }
+    }
+
+    pub fn modal_help_sw_run(self) -> &'static str {
+        match self {
+            Language::Zh => "选目录隔离启动 CLI",
+            Language::En => "Run CLI in folder",
+        }
+    }
+
+    pub fn modal_help_sw_clear(self) -> &'static str {
+        match self {
+            Language::Zh => "清除本区 PAT 恢复浏览器",
+            Language::En => "Clear region PAT",
+        }
+    }
+
+    pub fn modal_help_sw_update(self) -> &'static str {
+        match self {
+            Language::Zh => "检查或执行在线更新",
+            Language::En => "Check / run update",
+        }
+    }
+
+    pub fn modal_help_leg_active(self) -> &'static str {
+        match self {
+            Language::Zh => "生效",
+            Language::En => "Active",
+        }
+    }
+
+    pub fn modal_help_leg_user(self) -> &'static str {
+        "User"
+    }
+
+    pub fn modal_help_leg_exceeded(self) -> &'static str {
+        match self {
+            Language::Zh => "超额",
+            Language::En => "Exceeded",
+        }
+    }
+
+    pub fn modal_help_leg_err(self) -> &'static str {
+        match self {
+            Language::Zh => "异常",
+            Language::En => "Error",
+        }
+    }
+
+    pub fn modal_help_leg_loading(self) -> &'static str {
+        match self {
+            Language::Zh => "刷新",
+            Language::En => "Sync",
+        }
+    }
+
+    pub fn modal_help_leg_idle(self) -> &'static str {
+        match self {
+            Language::Zh => "空闲",
+            Language::En => "Idle",
         }
     }
 
@@ -249,64 +788,10 @@ impl Language {
         }
     }
 
-    pub fn tui_accounts_title(self, region: Region, count: usize, cli_bin: &str) -> String {
-        let bin_name = cli_bin_basename(cli_bin);
-        let env_key = region.env_token_key();
-        match (self, region) {
-            (Language::Zh, Region::China) => {
-                format!(" Qoder CN 国内版账号 ({count}) · {bin_name} · {env_key} ")
-            }
-            (Language::Zh, _) => {
-                format!(" Qoder 国际版账号 ({count}) · {bin_name} · {env_key} ")
-            }
-            (Language::En, Region::China) => {
-                format!(" Qoder CN Accounts ({count}) · {bin_name} · {env_key} ")
-            }
-            (Language::En, _) => {
-                format!(" Qoder Global Accounts ({count}) · {bin_name} · {env_key} ")
-            }
-        }
-    }
-
-    pub fn tui_details_title(self) -> &'static str {
-        match self {
-            Language::Zh => " 选中账号详情 ",
-            Language::En => " Selected Account Details ",
-        }
-    }
-
-    pub fn tui_active_label(self) -> &'static str {
-        match self {
-            Language::Zh => "当前:",
-            Language::En => "Active:",
-        }
-    }
-
-    pub fn tui_total_rem_label(self) -> &'static str {
-        match self {
-            Language::Zh => "总剩余:",
-            Language::En => "Total Rem:",
-        }
-    }
-
-    pub fn tui_sort_label(self) -> &'static str {
-        match self {
-            Language::Zh => "排序:",
-            Language::En => "Sort:",
-        }
-    }
-
     pub fn tui_syncing(self, n: usize) -> String {
         match self {
             Language::Zh => format!("刷新中 ({n})"),
             Language::En => format!("Syncing ({n})"),
-        }
-    }
-
-    pub fn tui_updated(self, ts: &str) -> String {
-        match self {
-            Language::Zh => format!("更新于 {ts}"),
-            Language::En => format!("Updated {ts}"),
         }
     }
 
@@ -366,80 +851,10 @@ impl Language {
         }
     }
 
-    pub fn detail_identity(self) -> &'static str {
-        match self {
-            Language::Zh => "身份: ",
-            Language::En => "Identity: ",
-        }
-    }
-
-    pub fn detail_tier(self) -> &'static str {
-        match self {
-            Language::Zh => "套餐类型: ",
-            Language::En => "Tier: ",
-        }
-    }
-
-    pub fn detail_key(self) -> &'static str {
-        match self {
-            Language::Zh => "密钥: ",
-            Language::En => "Key: ",
-        }
-    }
-
-    pub fn detail_plan(self) -> &'static str {
-        match self {
-            Language::Zh => "套餐用量: ",
-            Language::En => "Plan: ",
-        }
-    }
-
-    pub fn detail_plan_fmt(self, used: &str, rem: &str, total: &str, pct: f64) -> String {
-        match self {
-            Language::Zh => format!("已用 {used} / 剩余 {rem} / 总额 {total} ({pct:.1}%)"),
-            Language::En => format!("used {used} / rem {rem} / total {total} ({pct:.1}%)"),
-        }
-    }
-
     pub fn detail_no_quota(self) -> &'static str {
         match self {
             Language::Zh => "套餐用量: 暂无缓存额度数据",
             Language::En => "Plan: no cached quota yet",
-        }
-    }
-
-    pub fn detail_addon(self) -> &'static str {
-        match self {
-            Language::Zh => "加油包: ",
-            Language::En => "Add-on: ",
-        }
-    }
-
-    pub fn detail_org(self) -> &'static str {
-        match self {
-            Language::Zh => "组织包: ",
-            Language::En => "Org Pkg: ",
-        }
-    }
-
-    pub fn detail_total_rem(self) -> &'static str {
-        match self {
-            Language::Zh => "总剩余: ",
-            Language::En => "Total Rem: ",
-        }
-    }
-
-    pub fn detail_endpoint(self) -> &'static str {
-        match self {
-            Language::Zh => "端点: ",
-            Language::En => "Endpoint: ",
-        }
-    }
-
-    pub fn detail_checked(self) -> &'static str {
-        match self {
-            Language::Zh => "检查时间: ",
-            Language::En => "Checked: ",
         }
     }
 
@@ -450,13 +865,6 @@ impl Language {
         }
     }
 
-    pub fn detail_note(self) -> &'static str {
-        match self {
-            Language::Zh => "备注: ",
-            Language::En => "Note: ",
-        }
-    }
-
     pub fn detail_error(self) -> &'static str {
         match self {
             Language::Zh => "错误: ",
@@ -464,14 +872,7 @@ impl Language {
         }
     }
 
-    // === TUI 底栏就绪提示与快捷键帮助 ===
-
-    pub fn ready_text(self) -> &'static str {
-        match self {
-            Language::Zh => " 就绪",
-            Language::En => " Ready",
-        }
-    }
+    // === TUI 底栏快捷键帮助 ===
 
     pub fn tui_hotkeys(self, cli_bin: &str) -> String {
         let bin_name = cli_bin_basename(cli_bin);
@@ -508,20 +909,6 @@ impl Language {
         }
     }
 
-    pub fn modal_add_region_hint(self) -> &'static str {
-        match self {
-            Language::Zh => "(auto / global / cn)",
-            Language::En => "(auto / global / cn)",
-        }
-    }
-
-    pub fn modal_add_hint(self) -> &'static str {
-        match self {
-            Language::Zh => "Tab: 切换输入框 · ←/→/空格: 切换区域 · Enter: 保存 · Esc: 取消",
-            Language::En => "Tab: Next field · ←/→/Space: Change region · Enter: Save · Esc: Cancel",
-        }
-    }
-
     pub fn modal_err_empty_key(self) -> &'static str {
         match self {
             Language::Zh => "密钥 Key 不能为空",
@@ -540,13 +927,6 @@ impl Language {
         match self {
             Language::Zh => " 确定移除已保存账号 ",
             Language::En => " Remove saved account ",
-        }
-    }
-
-    pub fn modal_del_hint(self) -> &'static str {
-        match self {
-            Language::Zh => " [y / Enter] 确认删除   [n / Esc] 取消",
-            Language::En => " [y / Enter] Confirm   [n / Esc] Cancel",
         }
     }
 
@@ -802,13 +1182,6 @@ impl Language {
         match self {
             Language::Zh => ".. (切换磁盘)",
             Language::En => ".. (Switch drive)",
-        }
-    }
-
-    pub fn modal_run_dir_hint(self) -> &'static str {
-        match self {
-            Language::Zh => "Enter 启动/进入 · Tab 切换区域 · Ctrl+O 系统选择器 · ←/Backspace 上级 · Ctrl+U 清空 · Esc 取消",
-            Language::En => "Enter Launch/Open · Tab Switch pane · Ctrl+O System picker · ←/Backspace Up · Ctrl+U Clear · Esc Cancel",
         }
     }
 

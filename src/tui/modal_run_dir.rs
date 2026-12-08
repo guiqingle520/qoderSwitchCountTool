@@ -3,10 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 
 use crate::i18n::Language;
@@ -16,8 +19,9 @@ use crate::runner::{
 };
 
 use super::paste::{read_clipboard_text, sanitize_pasted_path};
-use super::render::centered_rect;
-use super::state::{Modal, TuiApp, TuiMessage};
+use super::render::display_width;
+use super::state::{Modal, RegionTab, TuiApp, TuiMessage};
+use super::theme::{centered_rect_clamped, Theme};
 use super::TuiExitAction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,137 +479,245 @@ impl TuiApp {
     }
 }
 
-// 渲染“选择启动工作目录”弹窗：包含路径输入行、最近使用目录（最多 4 行）与可滚动子目录浏览器
+// 渲染“选择启动工作目录”弹窗：三子区独立圆角框（输入区 / 最近使用 / 目录浏览 + 滚动条）与现代键帽底栏
 pub(super) fn render_run_dir_modal(
     f: &mut Frame,
     area: Rect,
     state: &RunDirModalState,
     lang: Language,
+    theme: Theme,
 ) {
-    let modal_height = area.height.saturating_sub(2).clamp(12, 22);
-    let popup = centered_rect(82, modal_height, area);
+    let tab = RegionTab::from_region(state.account.effective_region());
+    let accent = theme.region_accent(tab);
+    let modal_height = area.height.saturating_sub(2).clamp(13, 24);
+    let popup = centered_rect_clamped(58, 86, 82, modal_height, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(lang.modal_run_dir_title(&state.account.name, &state.cli_bin))
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
-
-    let mut lines: Vec<Line> = Vec::new();
-    let input_focused = state.focus == RunDirFocus::Input;
-    let input_prefix = if input_focused { "▶ " } else { "  " };
-    let input_label_style = if input_focused {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("{input_prefix}{} ", lang.modal_run_dir_input_label()),
-            input_label_style,
+    let title_left = Line::from(Span::styled(
+        format!(
+            " ▸ {} ",
+            lang.modal_run_dir_title(&state.account.name, &state.cli_bin).trim()
         ),
-        Span::raw(state.input.clone()),
-        Span::raw(if input_focused && !state.picking_native {
-            "_"
-        } else {
-            ""
-        }),
-    ]));
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    ));
+    let title_right = Line::from(Span::styled(
+        format!(" {} ", lang.modal_run_dir_picker_badge()),
+        Style::default().fg(theme.text_muted),
+    ));
+    let outer_block = theme.modal_block(title_left, Some(title_right), accent);
+    let inner = outer_block.inner(popup);
+    f.render_widget(outer_block, popup);
 
-    // 最近使用列表（若有，展示最多 4 行并带窗口滚动）
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
     let recent_dirs = state.recent_dirs();
-    if !recent_dirs.is_empty() {
-        let recent_focused = state.focus == RunDirFocus::Recent;
-        let hdr_style = if recent_focused {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        lines.push(Line::from(Span::styled(
-            format!("  {}", lang.modal_run_dir_recent_label()),
-            hdr_style,
-        )));
+    let has_recent = !recent_dirs.is_empty();
+    let has_error = state.error.is_some();
 
-        let max_recent = 4usize.min(recent_dirs.len());
-        let start = state
-            .recent_idx
-            .saturating_sub(max_recent.saturating_sub(1))
-            .min(recent_dirs.len().saturating_sub(max_recent));
-        for (offset, item) in recent_dirs[start..start + max_recent].iter().enumerate() {
-            let idx = start + offset;
-            let selected = recent_focused && idx == state.recent_idx;
-            let prefix = if selected { "  ▶ " } else { "    " };
-            let style = if selected {
+    let max_recent_rows = if inner.height >= 18 {
+        4
+    } else if inner.height >= 14 {
+        2
+    } else {
+        1
+    };
+    let recent_rows = recent_dirs.len().min(max_recent_rows);
+    let recent_box_h = if has_recent { (recent_rows + 2) as u16 } else { 0 };
+
+    let mut constraints = vec![Constraint::Length(3)]; // Input box
+    if has_recent {
+        constraints.push(Constraint::Length(recent_box_h));
+    }
+    constraints.push(Constraint::Min(4)); // Browse box
+    if has_error {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Length(1)); // Footer keycaps
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
+
+    let mut sec_idx = 0usize;
+    let input_rect = sections[sec_idx];
+    sec_idx += 1;
+    let recent_rect = if has_recent {
+        let r = sections[sec_idx];
+        sec_idx += 1;
+        Some(r)
+    } else {
+        None
+    };
+    let browse_rect = sections[sec_idx];
+    sec_idx += 1;
+    let error_rect = if has_error {
+        let r = sections[sec_idx];
+        sec_idx += 1;
+        Some(r)
+    } else {
+        None
+    };
+    let footer_rect = sections[sec_idx];
+
+    // === 1. 路径输入框 ===
+    let input_focused = state.focus == RunDirFocus::Input;
+    let input_border = if input_focused { accent } else { theme.border_muted };
+    let input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(input_border))
+        .padding(Padding::horizontal(1))
+        .title_top(Line::from(Span::styled(
+            format!(" {} ", lang.modal_run_dir_input_label().trim_end_matches(':')),
+            Style::default()
+                .fg(if input_focused { accent } else { theme.text_secondary })
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_top(
+            Line::from(Span::styled(
+                format!(" {} ", lang.modal_run_dir_paste_badge()),
+                Style::default().fg(theme.text_muted),
+            ))
+            .right_aligned(),
+        );
+    let mut input_spans = vec![Span::styled(
+        state.input.clone(),
+        Style::default().fg(theme.text_primary),
+    )];
+    if input_focused && !state.picking_native {
+        input_spans.push(Span::styled("▏", Style::default().fg(accent)));
+    }
+    f.render_widget(Paragraph::new(Line::from(input_spans)).block(input_block), input_rect);
+
+    // === 2. 最近使用目录 ===
+    if let Some(rect) = recent_rect {
+        let recent_focused = state.focus == RunDirFocus::Recent;
+        let recent_border = if recent_focused { accent } else { theme.border_muted };
+        let recent_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(recent_border))
+            .padding(Padding::horizontal(1))
+            .title_top(Line::from(Span::styled(
+                format!(" {} ", lang.modal_run_dir_recent_label().trim_end_matches(':')),
                 Style::default()
-                    .bg(Color::DarkGray)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Cyan)
-            };
-            lines.push(Line::from(Span::styled(format!("{prefix}{item}"), style)));
+                    .fg(if recent_focused { accent } else { theme.text_secondary })
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .title_top(
+                Line::from(Span::styled(
+                    format!(" {} / {} ", state.recent_idx + 1, recent_dirs.len()),
+                    Style::default().fg(theme.text_muted),
+                ))
+                .right_aligned(),
+            );
+        let recent_inner = recent_block.inner(rect);
+        f.render_widget(recent_block, rect);
+
+        let visible_recent = recent_rows.min(usize::from(recent_inner.height));
+        if visible_recent > 0 {
+            let start = state
+                .recent_idx
+                .saturating_sub(visible_recent.saturating_sub(1))
+                .min(recent_dirs.len().saturating_sub(visible_recent));
+            let mut recent_lines = Vec::with_capacity(visible_recent);
+            for (offset, item) in recent_dirs[start..start + visible_recent].iter().enumerate() {
+                let idx = start + offset;
+                let selected = recent_focused && idx == state.recent_idx;
+                let row_style = if selected {
+                    theme.selected_row_style().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let marker = if selected {
+                    Span::styled("▎ ", Style::default().fg(accent).add_modifier(Modifier::BOLD))
+                } else {
+                    Span::raw("  ")
+                };
+                let text_color = if selected {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                };
+                recent_lines.push(
+                    Line::from(vec![
+                        marker,
+                        Span::styled(item.as_str(), Style::default().fg(text_color)),
+                    ])
+                    .style(row_style),
+                );
+            }
+            f.render_widget(Paragraph::new(recent_lines), recent_inner);
         }
     }
 
-    // 浏览区域标题
+    // === 3. 目录浏览器 ===
     let browse_focused = state.focus == RunDirFocus::Browse;
-    let browse_hdr_style = if browse_focused {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
+    let browse_border = if browse_focused { accent } else { theme.border_muted };
     let browse_title = if state.loading {
         lang.modal_run_dir_loading().to_owned()
     } else if state.showing_drives {
-        lang.modal_run_dir_drives_label().to_string()
+        lang.modal_run_dir_drives_label().trim_end_matches(':').to_string()
     } else {
         lang.modal_run_dir_browse_label(&clean_path_display(&state.browse_dir))
+            .trim_end_matches(':')
+            .to_string()
     };
     let browse_title = if state.truncated && !state.loading {
         format!("{browse_title} {}", lang.modal_run_dir_truncated())
     } else {
         browse_title
     };
-    lines.push(Line::from(Span::styled(
-        format!("  {browse_title}"),
-        browse_hdr_style,
-    )));
-
-    // 预留底部的提示行（以及可选错误行），其余高度全部用于目录浏览器滚动窗口
-    let reserved_bottom = if state.error.is_some() { 2usize } else { 1usize };
-    let browse_slots = (inner.height as usize)
-        .saturating_sub(lines.len() + reserved_bottom)
-        .max(2);
 
     let total_browse = state.total_browse_rows();
+    let mut browse_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(browse_border))
+        .padding(Padding::horizontal(1))
+        .title_top(Line::from(Span::styled(
+            format!(" {browse_title} "),
+            Style::default()
+                .fg(if browse_focused { accent } else { theme.text_secondary })
+                .add_modifier(Modifier::BOLD),
+        )));
     if total_browse > 0 {
+        let pos = state.browse_idx.min(total_browse - 1) + 1;
+        browse_block = browse_block.title_top(
+            Line::from(Span::styled(
+                format!(" {pos} / {total_browse} "),
+                Style::default().fg(theme.text_muted),
+            ))
+            .right_aligned(),
+        );
+    }
+
+    let browse_inner = browse_block.inner(browse_rect);
+    f.render_widget(browse_block, browse_rect);
+
+    let browse_slots = usize::from(browse_inner.height);
+    if total_browse > 0 && browse_slots > 0 {
         let visible = browse_slots.min(total_browse);
         let start = state
             .browse_idx
             .saturating_sub(visible / 2)
             .min(total_browse.saturating_sub(visible));
 
+        let mut browse_lines = Vec::with_capacity(visible);
         for idx in start..start + visible {
             let selected = browse_focused && idx == state.browse_idx;
-            let prefix = if selected { "  ▶ " } else { "    " };
-
             let (label, base_color) = if state.showing_drives {
                 let drv = state
                     .browse_entries
                     .get(idx)
                     .map(|p| clean_path_display(p))
                     .unwrap_or_default();
-                (drv, Color::Yellow)
+                (drv, theme.warn)
             } else if idx == 0 {
-                (lang.modal_run_dir_here(&state.cli_bin), Color::Green)
+                (lang.modal_run_dir_here(&state.cli_bin), theme.ok)
             } else if idx == 1 {
                 let is_root = state.browse_dir.parent().is_none();
                 let txt = if is_root && cfg!(windows) {
@@ -613,7 +725,7 @@ pub(super) fn render_run_dir_modal(
                 } else {
                     lang.modal_run_dir_parent()
                 };
-                (txt.to_string(), Color::Yellow)
+                (txt.to_string(), theme.warn)
             } else {
                 let name = state
                     .browse_entries
@@ -621,37 +733,101 @@ pub(super) fn render_run_dir_modal(
                     .and_then(|p| p.file_name())
                     .map(|n| format!("{}/", n.to_string_lossy()))
                     .unwrap_or_default();
-                (name, Color::White)
+                (name, theme.text_primary)
             };
 
-            let style = if selected {
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .fg(if idx == 0 && !state.showing_drives {
-                        Color::LightGreen
-                    } else {
-                        Color::White
-                    })
-                    .add_modifier(Modifier::BOLD)
+            let row_style = if selected {
+                theme.selected_row_style().add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(base_color)
+                Style::default()
             };
-            lines.push(Line::from(Span::styled(format!("{prefix}{label}"), style)));
+            let marker = if selected {
+                Span::styled("▎ ", Style::default().fg(accent).add_modifier(Modifier::BOLD))
+            } else {
+                Span::raw("  ")
+            };
+            browse_lines.push(
+                Line::from(vec![
+                    marker,
+                    Span::styled(label, Style::default().fg(base_color)),
+                ])
+                .style(row_style),
+            );
+        }
+        f.render_widget(Paragraph::new(browse_lines), browse_inner);
+
+        if total_browse > browse_slots {
+            let mut sb_state =
+                ScrollbarState::new(total_browse.saturating_sub(browse_slots)).position(start);
+            f.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .thumb_style(Style::default().fg(accent))
+                    .track_style(Style::default().fg(theme.border_subtle)),
+                browse_inner,
+                &mut sb_state,
+            );
         }
     }
 
-    lines.push(Line::from(Span::styled(
-        format!("  {}", lang.modal_run_dir_hint()),
-        Style::default().fg(Color::DarkGray),
-    )));
-    if let Some(err) = &state.error {
-        lines.push(Line::from(Span::styled(
-            format!("  {}{err}", lang.detail_error()),
-            Style::default().fg(Color::Red),
-        )));
+    // === 4. 可选错误提示 ===
+    if let (Some(rect), Some(err)) = (error_rect, &state.error) {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" ✕ {}{err}", lang.detail_error()),
+                Style::default().fg(theme.err),
+            )))
+            .wrap(Wrap { trim: false }),
+            rect,
+        );
     }
 
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    // === 5. 键帽操作提示 ===
+    let left_foot = Line::from(vec![
+        theme.kbd_span("Tab", false, tab),
+        Span::styled(
+            format!(" {} · ", lang.modal_run_dir_key_focus()),
+            Style::default().fg(theme.text_secondary),
+        ),
+        theme.kbd_span("↑↓", false, tab),
+        Span::styled(
+            format!(" {} · ", lang.modal_run_dir_key_move()),
+            Style::default().fg(theme.text_secondary),
+        ),
+        theme.kbd_span("→/←", false, tab),
+        Span::styled(
+            format!(" {}", lang.modal_run_dir_key_nav()),
+            Style::default().fg(theme.text_secondary),
+        ),
+    ]);
+    let right_foot = Line::from(vec![
+        theme.kbd_span("Enter", true, tab),
+        Span::styled(
+            format!(" {} · ", lang.modal_run_dir_key_launch()),
+            Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+        ),
+        theme.kbd_span("Esc", false, tab),
+        Span::styled(
+            format!(" {}", lang.modal_run_dir_key_cancel()),
+            Style::default().fg(theme.text_secondary),
+        ),
+    ]);
+    let right_w = (display_width("Enter")
+        + 3
+        + display_width(lang.modal_run_dir_key_launch())
+        + 3
+        + display_width("Esc")
+        + 3
+        + display_width(lang.modal_run_dir_key_cancel()))
+    .min(usize::from(footer_rect.width)) as u16;
+    let foot_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(right_w)])
+        .split(footer_rect);
+    f.render_widget(Paragraph::new(left_foot), foot_cols[0]);
+    f.render_widget(
+        Paragraph::new(right_foot).alignment(Alignment::Right),
+        foot_cols[1],
+    );
 }
 
 #[cfg(test)]

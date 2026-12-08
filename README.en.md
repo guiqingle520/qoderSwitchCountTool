@@ -180,12 +180,13 @@ eval "$(qsw env --clear --shell bash)"
 | `Ctrl+V` / mouse paste | Paste into the Add Account and Working Directory modal inputs. In the directory modal, pasting **replaces** the whole input (no need to press `Ctrl+U` first), strips newlines and surrounding quotes (compatible with Windows Explorer "Copy as path"), and refreshes the directory browser below when the result is a valid directory. In the add-account modal, newlines are filtered and leading/trailing whitespace is trimmed |
 | `b` | Switch to healthy account with highest remaining credits in the active tab |
 | `r` | Refresh all accounts concurrently |
-| `a` | Add account (defaults to active tab's region; `Tab` next field, `←`/`→`/`Space` cycle region, `Enter` save) |
-| `d` / `Delete` | Remove selected account (with confirmation) |
+| `a` | Add account (defaults to active tab's region; `Tab` next field, `←`/`→`/`Space` cycle region, `Ctrl+R` toggle key visibility, `Enter` save) |
+| `d` / `Delete` | Remove selected account (with confirmation and active-account env warning) |
 | `s` | Cycle sort order (Remaining / Name / Usage % / Region) |
 | `c` | Clear User PAT for the active tab (`QODER_PERSONAL_ACCESS_TOKEN` or `QODERCN_PERSONAL_ACCESS_TOKEN`) |
 | `u` | Check for updates or self-update immediately |
 | `l` | Toggle Simplified Chinese / English UI and save |
+| `?` | Open full keyboard shortcuts and status legend overlay |
 | `q` / `Esc` / `Ctrl+C` | Quit TUI |
 
 ## Self-Update
