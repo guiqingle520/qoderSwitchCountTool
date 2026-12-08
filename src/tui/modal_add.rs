@@ -2,10 +2,10 @@
 
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::i18n::Language;
@@ -13,8 +13,9 @@ use crate::models::{AccountRecord, Region};
 use crate::store::next_default_name;
 
 use super::paste::{read_clipboard_text, sanitize_pasted_single_line};
-use super::render::{centered_rect, display_width};
-use super::state::{Modal, TuiApp};
+use super::render::display_width;
+use super::state::{Modal, RegionTab, TuiApp};
+use super::theme::{centered_rect_clamped, Theme};
 
 // 新增账号弹窗的焦点输入字段
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub(super) struct AddModalState {
     pub(super) region: Region,
     pub(super) note: String,
     pub(super) focus: AddField,
+    pub(super) reveal_key: bool,
     pub(super) error: Option<String>,
 }
 
@@ -64,6 +66,7 @@ impl Default for AddModalState {
             region: Region::Auto,
             note: String::new(),
             focus: AddField::Name,
+            reveal_key: false,
             error: None,
         }
     }
@@ -108,6 +111,14 @@ impl TuiApp {
         let Modal::Add(ref mut state) = self.modal else {
             return;
         };
+
+        // Ctrl+R：切换密钥明文显示/掩码，方便核对粘贴内容
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
+        {
+            state.reveal_key = !state.reveal_key;
+            return;
+        }
 
         match key.code {
             KeyCode::Esc => {
@@ -208,76 +219,198 @@ impl TuiApp {
     }
 }
 
-// 渲染“新增账号”弹窗：先用 Clear 清空底层区域，密钥字段以星号遮罩并在焦点字段末尾显示光标
+// 渲染“新增账号”弹窗：支持分段区域选择器、`Ctrl+R` 密钥显隐切换及现代键帽底栏
 pub(super) fn render_add_modal(
     f: &mut Frame,
     area: Rect,
     state: &AddModalState,
     lang: Language,
+    theme: Theme,
 ) {
-    let popup = centered_rect(72, 13, area);
+    let tab = RegionTab::from_region(state.region);
+    let accent = theme.region_accent(tab);
+    let height = if state.error.is_some() { 14 } else { 13 };
+    let popup = centered_rect_clamped(54, 72, 68, height, area);
     f.render_widget(Clear, popup);
 
-    let field_line = |label: &str, value: String, focused: bool| {
-        let prefix = if focused { "▶ " } else { "  " };
-        let style = if focused {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let pad = 7usize.saturating_sub(display_width(label));
-        Line::from(vec![
-            Span::styled(format!("{prefix}{label}{}: ", " ".repeat(pad)), style),
-            Span::raw(value),
-            Span::raw(if focused { "_" } else { "" }),
-        ])
-    };
+    let title_left = Line::from(Span::styled(
+        format!(" ＋ {} ", lang.modal_add_title().trim()),
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    ));
+    let title_right = Line::from(Span::styled(
+        format!(" {} ", lang.modal_add_esc_hint()),
+        Style::default().fg(theme.text_muted),
+    ));
+    let block = theme.modal_block(title_left, Some(title_right), accent);
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     let [lbl_name, lbl_key, lbl_region, lbl_note] = lang.modal_add_fields();
-    let masked_input = "*".repeat(state.key.chars().count());
+    let label_pad = |label: &str| " ".repeat(6usize.saturating_sub(display_width(label)));
+    let make_prefix = |focused: bool| -> Span<'static> {
+        if focused {
+            Span::styled("▸ ", Style::default().fg(accent).add_modifier(Modifier::BOLD))
+        } else {
+            Span::raw("  ")
+        }
+    };
+    let make_label = |label: &str, focused: bool| -> Span<'static> {
+        let style = if focused {
+            Style::default().fg(accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_muted)
+        };
+        Span::styled(format!("{}{label}: ", label_pad(label)), style)
+    };
+
+    // Name row
+    let name_focused = state.focus == AddField::Name;
+    let name_val = if state.name.is_empty() && !name_focused {
+        Span::styled(
+            lang.modal_add_auto_name(),
+            Style::default().fg(theme.text_muted),
+        )
+    } else {
+        Span::styled(state.name.clone(), Style::default().fg(theme.text_primary))
+    };
+    let mut name_spans = vec![make_prefix(name_focused), make_label(lbl_name, name_focused), name_val];
+    if name_focused {
+        name_spans.push(Span::styled("▏", Style::default().fg(accent)));
+    }
+
+    // Key row
+    let key_focused = state.focus == AddField::Key;
+    let key_display = if state.reveal_key {
+        state.key.clone()
+    } else {
+        "•".repeat(state.key.chars().count())
+    };
+    let mut key_spans = vec![
+        make_prefix(key_focused),
+        make_label(lbl_key, key_focused),
+        Span::styled(key_display, Style::default().fg(theme.text_primary)),
+    ];
+    if key_focused {
+        key_spans.push(Span::styled("▏", Style::default().fg(accent)));
+    }
+    key_spans.push(Span::raw("  "));
+    key_spans.push(Span::styled(
+        format!("[{}]", lang.modal_add_reveal_hint(state.reveal_key)),
+        Style::default().fg(theme.text_muted),
+    ));
+
+    // Region segmented control row
+    let reg_focused = state.focus == AddField::Region;
+    let mut reg_spans = vec![make_prefix(reg_focused), make_label(lbl_region, reg_focused)];
+    for opt in [Region::Auto, Region::Global, Region::China] {
+        let selected = state.region == opt;
+        let short = lang.modal_add_region_short(opt);
+        if selected {
+            let opt_tab = RegionTab::from_region(opt);
+            let mut pill_style = Style::default()
+                .fg(theme.text_primary)
+                .bg(theme.region_pill_bg(opt_tab))
+                .add_modifier(Modifier::BOLD);
+            if theme.is_no_color() {
+                pill_style = pill_style.add_modifier(Modifier::REVERSED);
+            }
+            reg_spans.push(Span::styled(format!(" ● {short} "), pill_style));
+        } else {
+            reg_spans.push(Span::styled(
+                format!("   {short}  "),
+                Style::default().fg(theme.text_muted),
+            ));
+        }
+        reg_spans.push(Span::raw(" "));
+    }
+
+    // Note row
+    let note_focused = state.focus == AddField::Note;
+    let note_val = if state.note.is_empty() && !note_focused {
+        Span::styled(
+            lang.modal_add_note_placeholder(),
+            Style::default().fg(theme.text_muted),
+        )
+    } else {
+        Span::styled(state.note.clone(), Style::default().fg(theme.text_primary))
+    };
+    let mut note_spans = vec![make_prefix(note_focused), make_label(lbl_note, note_focused), note_val];
+    if note_focused {
+        note_spans.push(Span::styled("▏", Style::default().fg(accent)));
+    }
+
     let mut lines = vec![
-        field_line(
-            lbl_name,
-            if state.name.is_empty() && state.focus != AddField::Name {
-                lang.modal_add_auto_name().to_string()
-            } else {
-                state.name.clone()
-            },
-            state.focus == AddField::Name,
-        ),
-        field_line(lbl_key, masked_input, state.focus == AddField::Key),
-        field_line(
-            lbl_region,
-            format!(
-                "< {} > {}",
-                lang.region_label(state.region),
-                lang.modal_add_region_hint()
-            ),
-            state.focus == AddField::Region,
-        ),
-        field_line(lbl_note, state.note.clone(), state.focus == AddField::Note),
+        Line::from(""),
+        Line::from(name_spans),
+        Line::from(""),
+        Line::from(key_spans),
+        Line::from(""),
+        Line::from(reg_spans),
+        Line::from(""),
+        Line::from(note_spans),
         Line::from(""),
         Line::from(Span::styled(
-            lang.modal_add_hint(),
-            Style::default().fg(Color::DarkGray),
+            "─".repeat(usize::from(inner.width)),
+            Style::default().fg(theme.border_subtle),
         )),
     ];
 
     if let Some(err) = &state.error {
         lines.push(Line::from(Span::styled(
-            format!("{}{err}", lang.detail_error()),
-            Style::default().fg(Color::Red),
+            format!("✕ {}{err}", lang.detail_error()),
+            Style::default().fg(theme.err),
         )));
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(lang.modal_add_title())
-        .border_style(Style::default().fg(Color::Cyan));
+    // 分割表单体与底栏，以便底栏右对齐显示保存键帽
+    let foot_h = 1u16;
+    let body_h = inner.height.saturating_sub(foot_h);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(body_h), Constraint::Length(foot_h)])
+        .split(inner);
 
-    f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), sections[0]);
+
+    let left_foot = Line::from(vec![
+        theme.kbd_span("Tab", false, tab),
+        Span::styled(
+            format!(" {} · ", lang.modal_add_key_switch()),
+            Style::default().fg(theme.text_secondary),
+        ),
+        theme.kbd_span("←→", false, tab),
+        Span::styled(
+            format!(" {} · ", lang.modal_add_key_region()),
+            Style::default().fg(theme.text_secondary),
+        ),
+        theme.kbd_span("Ctrl+V", false, tab),
+        Span::styled(
+            format!(" {}", lang.modal_add_key_paste()),
+            Style::default().fg(theme.text_secondary),
+        ),
+    ]);
+    let right_foot = Line::from(vec![
+        theme.kbd_span("Enter", true, tab),
+        Span::styled(
+            format!(" {}", lang.modal_add_key_save()),
+            Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let right_w = (display_width("Enter") + 3 + display_width(lang.modal_add_key_save()))
+        .min(usize::from(sections[1].width)) as u16;
+    let foot_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(right_w)])
+        .split(sections[1]);
+    f.render_widget(Paragraph::new(left_foot), foot_cols[0]);
+    f.render_widget(
+        Paragraph::new(right_foot).alignment(Alignment::Right),
+        foot_cols[1],
+    );
 }
 
 #[cfg(test)]
@@ -323,5 +456,30 @@ mod tests {
         state.focus = AddField::Region;
         state.apply_pasted_text("cn");
         assert_eq!(state.region, before);
+    }
+
+    #[tokio::test]
+    async fn ctrl_r_toggles_key_reveal_without_mutating_key_text() {
+        let (mut app, _) = crate::tui::tests::test_app(vec![]);
+        app.modal = Modal::Add(AddModalState {
+            key: "pt-secret-123".to_string(),
+            focus: AddField::Key,
+            ..AddModalState::default()
+        });
+
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        app.handle_add_modal_key(ctrl_r);
+        let Modal::Add(ref st) = app.modal else {
+            panic!("expected add modal");
+        };
+        assert!(st.reveal_key);
+        assert_eq!(st.key, "pt-secret-123");
+
+        app.handle_add_modal_key(ctrl_r);
+        let Modal::Add(ref st) = app.modal else {
+            panic!("expected add modal");
+        };
+        assert!(!st.reveal_key);
+        assert_eq!(st.key, "pt-secret-123");
     }
 }

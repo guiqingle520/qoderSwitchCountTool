@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{Local, Utc};
-use ratatui::style::Color;
 use ratatui::widgets::TableState;
 use tokio::sync::{mpsc, Semaphore};
 
@@ -29,6 +28,7 @@ use crate::updater::{
 use super::modal_add::AddModalState;
 use super::modal_run_dir::{DirLoad, RunDirModalState};
 use super::save::ConfigSaver;
+use super::theme::Theme;
 
 // 后台异步任务向 TUI 主事件循环发送的更新消息
 #[derive(Debug)]
@@ -102,13 +102,6 @@ impl RegionTab {
             RegionTab::Global => account.effective_region() != Region::China,
         }
     }
-
-    pub(super) fn accent_color(self) -> Color {
-        match self {
-            RegionTab::Global => Color::Cyan,
-            RegionTab::China => Color::Magenta,
-        }
-    }
 }
 
 // 当前激活的居中弹窗类型
@@ -118,12 +111,14 @@ pub(super) enum Modal {
     Add(AddModalState),
     ConfirmDelete { name: String },
     RunDir(Box<RunDirModalState>),
+    Help,
 }
 
 // TUI 应用核心运行时状态容器
 pub(super) struct TuiApp {
     pub(super) config: AppConfig,
     pub(super) lang: Language,
+    pub(super) theme: Theme,
     pub(super) snapshots: Vec<AccountSnapshot>,
     global_indices: Vec<usize>,
     china_indices: Vec<usize>,
@@ -208,6 +203,7 @@ impl TuiApp {
         Self {
             config,
             lang,
+            theme: Theme::detect(),
             snapshots,
             global_indices,
             china_indices,
@@ -620,6 +616,18 @@ impl TuiApp {
         }
         self.modal = Modal::None;
         true
+    }
+
+    // 处理 `?` 帮助与图例弹窗的按键关闭逻辑
+    pub(super) fn handle_help_modal_key(&mut self, key: crossterm::event::KeyEvent) {
+        if matches!(
+            key.code,
+            crossterm::event::KeyCode::Esc
+                | crossterm::event::KeyCode::Enter
+                | crossterm::event::KeyCode::Char('?' | 'q')
+        ) {
+            self.modal = Modal::None;
+        }
     }
 
     // 按账号所属区域切换对应的全局 User 级 PAT 并刷新列表激活指示

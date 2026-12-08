@@ -12,11 +12,13 @@
 
 mod frame_trace;
 mod modal_add;
+mod modal_help;
 mod modal_run_dir;
 mod paste;
 mod render;
 mod save;
 mod state;
+mod theme;
 
 use std::io::{self, Stdout};
 use std::path::PathBuf;
@@ -337,7 +339,7 @@ fn dispatch_paste(app: &mut TuiApp, text: &str) -> bool {
     match app.modal {
         Modal::Add(_) => app.handle_add_modal_paste(text),
         Modal::RunDir(_) => app.handle_run_dir_modal_paste(text),
-        Modal::None | Modal::ConfirmDelete { .. } => return false,
+        Modal::None | Modal::ConfirmDelete { .. } | Modal::Help => return false,
     }
     true
 }
@@ -427,7 +429,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                         | KeyCode::Left
                         | KeyCode::Right
                 ),
-                Modal::ConfirmDelete { .. } => false,
+                Modal::ConfirmDelete { .. } | Modal::Help => false,
             };
         if !safe {
             return None;
@@ -447,8 +449,12 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
         Modal::Add(_) => app.handle_add_modal_key(key),
         Modal::ConfirmDelete { .. } => app.handle_delete_modal_key(key),
         Modal::RunDir(_) => app.handle_run_dir_modal_key(key),
+        Modal::Help => app.handle_help_modal_key(key),
         Modal::None => match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Some(TuiExitAction::Quit),
+            KeyCode::Char('?') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.modal = Modal::Help;
+            }
             KeyCode::Tab | KeyCode::BackTab => app.set_active_tab(app.active_tab.toggle()),
             KeyCode::Left | KeyCode::Char('1') => app.set_active_tab(state::RegionTab::Global),
             KeyCode::Right | KeyCode::Char('2') => app.set_active_tab(state::RegionTab::China),

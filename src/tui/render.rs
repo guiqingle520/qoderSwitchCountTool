@@ -1,61 +1,68 @@
-//! TUI 主界面渲染模块：五段式纵向布局、区域页签、账号表格、详情面板、底栏与确认删除弹窗。
+//! TUI 主界面渲染模块：极简双行顶栏、宽窄屏自适应工作区、结构化详情面板、键帽底栏与删除确认弹窗。
 
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
-use chrono::Local;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use chrono::{DateTime, Local, Utc};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{
+    Cell, Clear, Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table,
+    TableState, Wrap,
+};
 use ratatui::Frame;
 
-use crate::format::{format_credits, format_expiry, format_extra_buckets, render_bar_plain};
+use crate::format::{format_credits, format_expiry};
 use crate::i18n::Language;
-use crate::models::{AccountSnapshot, FetchState, Region};
+use crate::models::{AccountSnapshot, FetchState, QuotaBucket, Region};
 use crate::store::mask_key;
 
 use super::modal_add::render_add_modal;
+use super::modal_help::render_help_modal;
 use super::modal_run_dir::render_run_dir_modal;
 use super::state::{Modal, RegionTab, TuiApp};
+use super::theme::{centered_rect_clamped, Theme};
 use super::SPINNER_FRAMES;
 
-// 渲染整体五段式纵向布局（顶栏状态、区域页签、账号表格、选中详情、底栏热键），并在最上层叠加激活中的弹窗
+/// 宽屏左右分栏断点的最小终端列数。
+pub(super) const WIDE_BREAKPOINT: u16 = 112;
+const COMPACT_ID_MIN_WIDTH: u16 = 92;
+
+// 渲染整体三段式布局（双行无框顶栏 / 宽窄屏自适应工作区 / 反馈与键帽底栏），并在最上层叠加激活中的弹窗
 pub(super) fn render_ui(f: &mut Frame, app: &mut TuiApp) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Length(3),
             Constraint::Min(6),
-            Constraint::Length(7),
             Constraint::Length(2),
         ])
         .split(area);
 
-    render_header(f, chunks[0], app);
-    render_tabs(f, chunks[1], app);
-    render_table(f, chunks[2], app);
-    render_details(f, chunks[3], app);
-    render_footer(f, chunks[4], app);
+    render_top_bar(f, chunks[0], app);
+    render_workspace(f, chunks[1], app);
+    render_footer(f, chunks[2], app);
 
     match &app.modal {
         Modal::None => {}
-        Modal::Add(state) => render_add_modal(f, area, state, app.lang),
-        Modal::ConfirmDelete { name } => render_delete_modal(f, area, name, app.lang),
-        Modal::RunDir(state) => render_run_dir_modal(f, area, state, app.lang),
+        Modal::Add(state) => render_add_modal(f, area, state, app.lang, app.theme),
+        Modal::ConfirmDelete { name } => render_delete_modal(f, area, name, app),
+        Modal::RunDir(state) => render_run_dir_modal(f, area, state, app.lang, app.theme),
+        Modal::Help => render_help_modal(f, area, app),
     }
 }
 
-// 格式化单区域顶栏简短激活标识
-fn format_header_region_badge(
+// 解析单区域顶栏简短激活状态：返回 `(展示名称, 状态标签, 是否已启用Token, 是否进程覆盖)`
+fn resolve_header_active(
     snapshots: &[AccountSnapshot],
     proc_tok: Option<&str>,
     user_tok: Option<&str>,
+    region: Region,
     lang: Language,
-) -> Option<String> {
+) -> (String, Option<&'static str>, bool, bool) {
     let find_name = |tok: &str| -> String {
         snapshots
             .iter()
@@ -65,167 +72,374 @@ fn format_header_region_badge(
     };
 
     match (proc_tok, user_tok) {
-        (Some(p), Some(u)) if p == u => Some(format!(
-            "{} ({})",
+        (Some(p), Some(u)) if p == u => (find_name(p), Some(lang.active_synced_tag()), true, false),
+        (Some(p), _) => (
             find_name(p),
-            lang.active_synced_tag()
-        )),
-        (Some(p), _) => Some(format!(
-            "{} ({})",
-            find_name(p),
-            lang.active_process_override_tag()
-        )),
-        (None, Some(u)) => Some(format!("{} ({})", find_name(u), lang.active_user_env_tag())),
-        (None, None) => None,
+            Some(lang.active_process_override_tag()),
+            true,
+            true,
+        ),
+        (None, Some(u)) => (find_name(u), Some(lang.active_user_env_tag()), true, false),
+        (None, None) => (
+            lang.local_browser_label(region).to_string(),
+            None,
+            false,
+            false,
+        ),
     }
 }
 
-// 渲染顶栏：展示工具徽标、当前语言、当前页签对应区域与 CLI 生效状态、本页签总剩余积分、排序及同步状态
-fn render_header(f: &mut Frame, area: Rect, app: &TuiApp) {
-    let lang = app.lang;
-    let active_region = app.active_tab.as_region();
-    let has_active = app.process_tokens.for_region(active_region).is_some()
-        || app.user_tokens.for_region(active_region).is_some();
-    let region_badge = format_header_region_badge(
-        &app.snapshots,
-        app.process_tokens.for_region(active_region),
-        app.user_tokens.for_region(active_region),
-        lang,
-    );
-    let active_label =
-        region_badge.unwrap_or_else(|| lang.local_browser_label(active_region).to_string());
-
-    let cli_bin = app.active_cli_bin();
-    let bin_name = Path::new(cli_bin)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(cli_bin);
-    let active_prefix = lang.tui_active_label().trim_end_matches(':');
-
-    let total_rem: f64 = app
-        .active_indices()
-        .iter()
-        .map(|&idx| &app.snapshots[idx])
-        .map(AccountSnapshot::remaining_credits)
-        .sum();
-
-    let status_right = if app.in_flight > 0 {
-        format!(
-            "{} {}",
-            SPINNER_FRAMES[app.spinner_idx],
-            lang.tui_syncing(app.in_flight)
-        )
-    } else if let Some(ts) = &app.last_refresh {
-        lang.tui_updated(ts)
-    } else {
-        lang.tui_cached().to_string()
-    };
-
-    let mut header_spans = vec![
-        Span::styled(
-            " qsw ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("[{}]", lang.badge()),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if let Some(upd) = &app.available_update {
-        header_spans.push(Span::raw(" "));
-        header_spans.push(Span::styled(
-            format!("[{}]", lang.tui_update_badge(&upd.latest_tag)),
-            Style::default()
-                .fg(Color::LightMagenta)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    header_spans.extend([
-        Span::raw(format!("  {active_prefix} [{bin_name}]: ")),
-        Span::styled(
-            active_label,
-            Style::default()
-                .fg(if has_active {
-                    Color::Green
-                } else {
-                    Color::Yellow
-                })
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!("  |  {} ", lang.tui_total_rem_label())),
-        Span::styled(
-            format!("{} {}", format_credits(total_rem), lang.credits_unit()),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!(
-            "  |  {} {}  |  {}",
-            lang.tui_sort_label(),
-            lang.sort_label(app.sort_by),
-            status_right
-        )),
-    ]);
-    let line = Line::from(header_spans);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(lang.tui_header_title());
-    let p = Paragraph::new(line).block(block);
-    f.render_widget(p, area);
+fn line_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|s| display_width(&s.content)).sum()
 }
 
-// 渲染国际版（Qoder）与国内版（Qoder CN）双页签切换条及各自激活圆点指示
-fn render_tabs(f: &mut Frame, area: Rect, app: &TuiApp) {
+// 渲染极简无框顶栏：第 1 行为品牌 + 区域胶囊页签 + 语言/同步态；第 2 行为生效账号与 KPI 摘要；第 3 行为极细分割线
+fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
     let lang = app.lang;
-    let make_tab_spans = |idx_num: u8, tab: RegionTab| -> Vec<Span<'static>> {
+    let theme = app.theme;
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    // === Row 0: Brand + Region Tabs (Left) & Update/Lang/Sync (Right) ===
+    let compact_tabs = area.width < 88;
+    let build_tab_spans = |idx_num: u8, tab: RegionTab| -> Vec<Span<'static>> {
         let reg = tab.as_region();
         let count = app.tab_count(tab);
         let is_selected = app.active_tab == tab;
         let has_token =
             app.process_tokens.for_region(reg).is_some() || app.user_tokens.for_region(reg).is_some();
-        let label = format!(" [{idx_num}] {} ({count}) ", lang.tui_tab_name(reg));
-        let label_style = if is_selected {
-            let fg = if tab == RegionTab::Global {
-                Color::Black
+        let tab_label = if compact_tabs {
+            lang.tui_tab_short_name(reg)
+        } else {
+            lang.tui_tab_name(reg)
+        };
+        let dot = if has_token { "●" } else { "○" };
+        let dot_color = if has_token { theme.ok } else { theme.text_muted };
+
+        if is_selected {
+            let pill_bg = theme.region_pill_bg(tab);
+            let accent = theme.region_accent(tab);
+            let mut pill_style = Style::default()
+                .fg(theme.text_primary)
+                .bg(pill_bg)
+                .add_modifier(Modifier::BOLD);
+            if theme.is_no_color() {
+                pill_style = pill_style.add_modifier(Modifier::REVERSED);
+            }
+            let num_style = if theme.is_no_color() {
+                pill_style
             } else {
-                Color::White
+                Style::default()
+                    .fg(accent)
+                    .bg(pill_bg)
+                    .add_modifier(Modifier::BOLD)
             };
-            Style::default()
-                .fg(fg)
-                .bg(tab.accent_color())
-                .add_modifier(Modifier::BOLD)
+            let count_style = if theme.is_no_color() {
+                pill_style
+            } else {
+                Style::default().fg(theme.text_secondary).bg(pill_bg)
+            };
+            let dot_style = if theme.is_no_color() {
+                pill_style
+            } else {
+                Style::default().fg(dot_color).bg(pill_bg)
+            };
+
+            vec![
+                Span::styled(format!(" {idx_num} "), num_style),
+                Span::styled(format!("{tab_label} "), pill_style),
+                Span::styled(format!("({count}) "), count_style),
+                Span::styled(format!("{dot} "), dot_style),
+            ]
         } else {
-            Style::default().fg(Color::Gray)
-        };
-        let dot_span = if has_token {
-            Span::styled(" ●", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled(" ○", Style::default().fg(Color::DarkGray))
-        };
-        vec![Span::styled(label, label_style), dot_span]
+            vec![
+                Span::styled(
+                    format!("  {idx_num} {tab_label} ({count}) "),
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
+            ]
+        }
     };
 
-    let mut spans = vec![Span::raw(" ")];
-    spans.extend(make_tab_spans(1, RegionTab::Global));
-    spans.push(Span::styled("   │   ", Style::default().fg(Color::DarkGray)));
-    spans.extend(make_tab_spans(2, RegionTab::China));
+    let mut left_spans = vec![
+        Span::styled(
+            " ◆ ",
+            Style::default()
+                .fg(theme.brand_dot)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "qsw",
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+    ];
+    left_spans.extend(build_tab_spans(1, RegionTab::Global));
+    left_spans.push(Span::raw(" "));
+    left_spans.extend(build_tab_spans(2, RegionTab::China));
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(lang.tui_tabs_title())
-        .border_style(Style::default().fg(app.active_tab.accent_color()));
-    let p = Paragraph::new(Line::from(spans)).block(block);
-    f.render_widget(p, area);
+    let sync_spans: Vec<Span<'static>> = if app.in_flight > 0 {
+        vec![
+            Span::styled(
+                format!("{} ", SPINNER_FRAMES[app.spinner_idx]),
+                Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                lang.tui_syncing(app.in_flight),
+                Style::default().fg(theme.info),
+            ),
+        ]
+    } else if let Some(ts) = &app.last_refresh {
+        vec![
+            Span::styled("✓ ", Style::default().fg(theme.ok)),
+            Span::styled(ts.clone(), Style::default().fg(theme.text_secondary)),
+        ]
+    } else {
+        vec![
+            Span::styled("● ", Style::default().fg(theme.text_muted)),
+            Span::styled(
+                lang.tui_cached().to_string(),
+                Style::default().fg(theme.text_muted),
+            ),
+        ]
+    };
+
+    let lang_span = Span::styled(
+        format!("[{}]", lang.badge()),
+        Style::default().fg(theme.text_secondary),
+    );
+    let upd_span = app.available_update.as_ref().map(|upd| {
+        Span::styled(
+            format!(" {} ", lang.tui_update_badge(&upd.latest_tag)),
+            Style::default()
+                .fg(theme.accent_china)
+                .bg(theme.bg_pill_china)
+                .add_modifier(Modifier::BOLD),
+        )
+    });
+
+    let left_w = line_width(&left_spans);
+    let avail_w = usize::from(area.width);
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    let sync_w = line_width(&sync_spans) + 1;
+    let lang_w = display_width(&lang_span.content) + 2;
+    let upd_w = upd_span
+        .as_ref()
+        .map_or(0, |s| display_width(&s.content) + 2);
+
+    let show_upd = upd_span.is_some() && left_w + sync_w + lang_w + upd_w + 2 <= avail_w;
+    let show_lang = left_w + sync_w + lang_w + 2 <= avail_w;
+    if show_upd {
+        if let Some(u) = upd_span {
+            right_spans.push(u);
+            right_spans.push(Span::raw("  "));
+        }
+    }
+    if show_lang {
+        right_spans.push(lang_span);
+        right_spans.push(Span::raw("  "));
+    }
+    right_spans.extend(sync_spans);
+    right_spans.push(Span::raw(" "));
+
+    let right_w = line_width(&right_spans).min(avail_w) as u16;
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(right_w)])
+        .split(rows[0]);
+    f.render_widget(Paragraph::new(Line::from(left_spans)), top_cols[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+        top_cols[1],
+    );
+
+    // === Row 1: Active Account + KPI Summary ===
+    let active_tab = app.active_tab;
+    let active_region = active_tab.as_region();
+    let active_accent = theme.region_accent(active_tab);
+    let cli_bin = app.active_cli_bin();
+    let bin_name = Path::new(cli_bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(cli_bin);
+
+    let (active_name, status_tag, is_active, is_override) = resolve_header_active(
+        &app.snapshots,
+        app.process_tokens.for_region(active_region),
+        app.user_tokens.for_region(active_region),
+        active_region,
+        lang,
+    );
+
+    let mut kpi_left = vec![
+        Span::styled(
+            format!(" {} ", lang.tui_active_short()),
+            Style::default().fg(theme.text_muted),
+        ),
+        Span::styled(
+            format!("[{bin_name}] "),
+            Style::default().fg(theme.text_secondary),
+        ),
+        Span::styled(
+            active_name,
+            Style::default()
+                .fg(if is_active { theme.ok } else { theme.warn })
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(tag) = status_tag {
+        let tag_color = if is_override { theme.warn } else { theme.ok };
+        kpi_left.push(Span::raw(" "));
+        kpi_left.push(Span::styled(
+            format!("({tag})"),
+            Style::default().fg(tag_color),
+        ));
+    }
+
+    let indices = app.active_indices();
+    let total_count = indices.len();
+    let mut total_rem = 0.0;
+    let mut healthy_count = 0usize;
+    for &idx in indices {
+        let snap = &app.snapshots[idx];
+        total_rem += snap.remaining_credits();
+        let is_err = matches!(snap.state, FetchState::Err(_));
+        let is_exceeded = snap
+            .account
+            .cached_quota
+            .as_ref()
+            .is_some_and(|q| q.is_quota_exceeded);
+        if !is_err && !is_exceeded {
+            healthy_count += 1;
+        }
+    }
+
+    let mut kpi_right = vec![
+        Span::styled(
+            format!("{} ", lang.tui_rem_short_label()),
+            Style::default().fg(theme.text_muted),
+        ),
+        Span::styled(
+            format_credits(total_rem),
+            Style::default()
+                .fg(active_accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if area.width >= COMPACT_ID_MIN_WIDTH {
+        kpi_right.push(Span::styled(
+            format!(" {}", lang.credits_unit()),
+            Style::default().fg(theme.text_secondary),
+        ));
+    }
+    kpi_right.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+    kpi_right.push(Span::styled(
+        format!("{} ", lang.tui_healthy_label()),
+        Style::default().fg(theme.text_muted),
+    ));
+    kpi_right.push(Span::styled(
+        format!("{healthy_count}/{total_count}"),
+        Style::default().fg(theme.text_secondary),
+    ));
+
+    if area.width >= COMPACT_ID_MIN_WIDTH {
+        kpi_right.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+        kpi_right.push(Span::styled(
+            format!("{} ", lang.tui_sort_short_label()),
+            Style::default().fg(theme.text_muted),
+        ));
+        kpi_right.push(Span::styled(
+            lang.sort_label(app.sort_by),
+            Style::default().fg(theme.text_secondary),
+        ));
+    }
+    kpi_right.push(Span::raw(" "));
+
+    let kpi_left_w = line_width(&kpi_left);
+    let mut kpi_right_w = line_width(&kpi_right);
+    if kpi_left_w + kpi_right_w + 2 > avail_w {
+        // 极端窄屏下保留左端状态与精简右端余额，避免重叠
+        kpi_right = vec![
+            Span::styled(
+                format_credits(total_rem),
+                Style::default()
+                    .fg(active_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ];
+        kpi_right_w = line_width(&kpi_right);
+    }
+
+    let kpi_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(kpi_right_w.min(avail_w) as u16),
+        ])
+        .split(rows[1]);
+    f.render_widget(Paragraph::new(Line::from(kpi_left)), kpi_cols[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(kpi_right)).alignment(Alignment::Right),
+        kpi_cols[1],
+    );
+
+    // === Row 2: Subtle Divider ===
+    let rule = "─".repeat(usize::from(area.width));
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            rule,
+            Style::default().fg(theme.border_subtle),
+        ))),
+        rows[2],
+    );
 }
 
-// 渲染当前选中区域页签下的账号列表表格：按状态图标、进度条色彩阈值和七列宽度约束排版
+// 响应式工作区：宽屏 (>= 112) 左右分栏；窄屏 (< 112) 上下堆叠自适应
+fn render_workspace(f: &mut Frame, area: Rect, app: &mut TuiApp) {
+    if area.width >= WIDE_BREAKPOINT {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(62),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .split(area);
+        render_table(f, cols[0], app, true);
+        render_inspector_wide(f, cols[2], app);
+    } else {
+        let show_identity = area.width >= COMPACT_ID_MIN_WIDTH;
+        let details_h = if area.height >= 16 {
+            8
+        } else if area.height >= 12 {
+            6
+        } else {
+            0
+        };
+        if details_h > 0 {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(5), Constraint::Length(details_h)])
+                .split(area);
+            render_table(f, rows[0], app, show_identity);
+            render_inspector_compact(f, rows[1], app);
+        } else {
+            render_table(f, area, app, show_identity);
+        }
+    }
+}
+
+// 渲染当前选中区域页签下的账号列表表格：支持 5 列（含身份）与 4 列（窄屏隐藏身份）自适应
 fn table_window(count: usize, height: usize, state: &TableState) -> Range<usize> {
     if count == 0 || height == 0 {
         return 0..0;
@@ -237,24 +451,97 @@ fn table_window(count: usize, height: usize, state: &TableState) -> Range<usize>
     offset..(offset + height).min(count)
 }
 
-fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
+fn format_compact_expiry(
+    dt: Option<DateTime<Utc>>,
+    lang: Language,
+    theme: Theme,
+) -> (String, Color) {
+    let Some(exp) = dt else {
+        return ("-".to_string(), theme.text_muted);
+    };
+    let diff = exp.signed_duration_since(Utc::now());
+    let days = diff.num_days();
+    if diff.num_seconds() < 0 {
+        (lang.expiry_expired().to_string(), theme.err)
+    } else if days == 0 {
+        (lang.expiry_lt_one_day().to_string(), theme.err)
+    } else if days <= 7 {
+        (
+            format!("{days}{}", lang.expiry_days_suffix()),
+            theme.warn,
+        )
+    } else {
+        (
+            format!("{days}{}", lang.expiry_days_suffix()),
+            theme.text_secondary,
+        )
+    }
+}
+
+fn available_extra_credits(addon: Option<&QuotaBucket>, org: Option<&QuotaBucket>) -> f64 {
+    let mut sum = 0.0;
+    if let Some(a) = addon.filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0)) {
+        sum += a.remaining.max(0.0);
+    }
+    if let Some(o) = org.filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0)) {
+        sum += o.remaining.max(0.0);
+    }
+    sum
+}
+
+fn extra_and_expiry_line(snap: &AccountSnapshot, lang: Language, theme: Theme) -> Line<'static> {
+    if matches!(snap.state, FetchState::Err(_)) {
+        return Line::from(Span::styled("-", Style::default().fg(theme.text_muted)))
+            .right_aligned();
+    }
+    let Some(q) = &snap.account.cached_quota else {
+        return Line::from(Span::styled("-", Style::default().fg(theme.text_muted)))
+            .right_aligned();
+    };
+
+    let extra = available_extra_credits(q.addon.as_ref(), q.org.as_ref());
+    let (exp_txt, exp_color) = format_compact_expiry(q.expires_at, lang, theme);
+
+    let mut spans = Vec::new();
+    if extra > 0.0 {
+        spans.push(Span::styled(
+            format!("+{}", format_credits(extra)),
+            Style::default().fg(theme.info),
+        ));
+        spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+    }
+    spans.push(Span::styled(exp_txt, Style::default().fg(exp_color)));
+    Line::from(spans).right_aligned()
+}
+
+fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool) {
     let lang = app.lang;
+    let theme = app.theme;
     let active_tab = app.active_tab;
     let active_region = active_tab.as_region();
-    let cli_bin = app.active_cli_bin();
+    let accent = theme.region_accent(active_tab);
     let count = app.tab_count(active_tab);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(lang.tui_accounts_title(active_region, count, cli_bin))
-        .border_style(Style::default().fg(active_tab.accent_color()));
+    let selected_abs = app.table_state_for(active_tab).selected();
+    let title_left = Line::from(Span::styled(
+        format!(" {} ", lang.tui_accounts_panel_title(active_region)),
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    ));
+    let title_right = (count > 0).then(|| {
+        let pos = selected_abs.map_or(0, |i| i.min(count - 1) + 1);
+        Line::from(Span::styled(
+            format!(" {pos} / {count} "),
+            Style::default().fg(theme.text_muted),
+        ))
+    });
+    let block = theme.panel_block(title_left, title_right, accent);
 
     if count == 0 {
         let msg = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
                 format!("  {}", lang.tui_empty_tab_table(active_region)),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.text_muted),
             )),
         ])
         .block(block)
@@ -263,15 +550,36 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
         return;
     }
 
-    let header = Row::new(lang.table_headers().map(Cell::new)).style(
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    );
+    let header_style = Style::default()
+        .fg(theme.text_muted)
+        .add_modifier(Modifier::BOLD);
+    let header = if show_identity {
+        let [h0, h1, h2, h3, h4] = lang.tui_table_headers_wide();
+        Row::new([
+            Cell::new(h0),
+            Cell::new(h1),
+            Cell::new(h2),
+            Cell::new(h3),
+            Cell::new(Line::from(h4).right_aligned()),
+        ])
+        .style(header_style)
+    } else {
+        let [h0, h1, h2, h3] = lang.tui_table_headers_compact();
+        Row::new([
+            Cell::new(h0),
+            Cell::new(h1),
+            Cell::new(h2),
+            Cell::new(Line::from(h3).right_aligned()),
+        ])
+        .style(header_style)
+    };
 
-    let height = usize::from(block.inner(area).height.saturating_sub(1)); // table header
+    let inner_area = block.inner(area);
+    let height = usize::from(inner_area.height.saturating_sub(1)); // table header
+    let spinner_ch = SPINNER_FRAMES[app.spinner_idx];
     let state = app.table_state_for_mut(active_tab);
     let window = table_window(count, height, state);
+    let window_start = window.start;
     let selected = state
         .selected()
         .and_then(|row| window.contains(&row).then(|| row - window.start));
@@ -279,172 +587,286 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
         *state.offset_mut() = window.start;
     }
     let mut local_state = TableState::default().with_selected(selected);
+
     let rows = app.tab_indices(active_tab)[window]
         .iter()
         .map(|&idx| &app.snapshots[idx])
         .map(|snap| {
             let active_eff = snap.is_active_effective(&app.process_tokens);
             let (st, st_color) = match &snap.state {
-                FetchState::Loading => ("⟳", Color::Cyan),
-                FetchState::Err(_) => (if active_eff { "*!" } else { "!" }, Color::Red),
+                FetchState::Loading => (spinner_ch, theme.info),
+                FetchState::Err(_) => ("✕", theme.err),
                 _ if snap
                     .account
                     .cached_quota
                     .as_ref()
                     .is_some_and(|q| q.is_quota_exceeded) =>
                 {
-                    (if active_eff { "*~" } else { "~" }, Color::Yellow)
+                    ("◐", theme.warn)
                 }
-                _ if active_eff => ("*", Color::Green),
-                _ if snap.is_active_user => ("U", Color::Cyan),
-                _ => (" ", Color::White),
+                _ if active_eff => ("●", theme.ok),
+                _ if snap.is_active_user => ("◉", theme.info),
+                _ => ("·", theme.text_muted),
             };
 
-            let reg = snap.account.effective_region().short_tag();
-            let reg_color = match snap.account.effective_region() {
-                Region::China => Color::Magenta,
-                Region::Global => Color::Cyan,
-                Region::Auto => Color::DarkGray,
-            };
+            let mut name_spans = vec![Span::styled(
+                snap.account.name.as_str(),
+                if active_eff {
+                    Style::default().fg(theme.ok).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD)
+                },
+            )];
+            if snap.account.effective_region() == Region::Auto {
+                name_spans.push(Span::styled(
+                    " AUTO",
+                    Style::default().fg(theme.text_muted),
+                ));
+            }
+            let name_cell = Cell::from(Line::from(name_spans));
 
-            let identity = snap
-                .account
-                .cached_profile
-                .as_ref()
-                .and_then(|p| p.email.as_deref().or(p.username.as_deref()))
-                .map_or_else(|| Cow::Owned(mask_key(&snap.account.key)), Cow::Borrowed);
-
-            let (plan_text, plan_color, extra_text, exp_text) = match &snap.state {
+            let plan_line: Line<'static> = match &snap.state {
                 FetchState::Err(err) => {
-                    let short: String = err.chars().take(34).collect();
-                    (
+                    let short: String = err.chars().take(24).collect();
+                    Line::from(Span::styled(
                         format!("ERR: {short}"),
-                        Color::Red,
-                        Cow::Borrowed("-"),
-                        Cow::Borrowed("-"),
-                    )
+                        Style::default().fg(theme.err),
+                    ))
                 }
                 _ => {
                     if let Some(q) = &snap.account.cached_quota {
-                        let (pt, pc) = if let Some(plan) = &q.plan {
-                            let bar = render_bar_plain(plan.percentage, 8);
-                            let txt = format!(
-                                "{bar} {}/{} ({:.0}%)",
+                        if let Some(plan) = &q.plan {
+                            let mut spans = theme.smooth_bar_spans(plan.percentage, 8);
+                            spans.push(Span::raw(" "));
+                            spans.push(Span::styled(
                                 format_credits(plan.remaining),
-                                format_credits(plan.total),
-                                plan.percentage
-                            );
-                            let col = if plan.percentage >= 95.0 {
-                                Color::Red
-                            } else if plan.percentage >= 80.0 {
-                                Color::Yellow
-                            } else {
-                                Color::Green
-                            };
-                            (txt, col)
+                                Style::default()
+                                    .fg(theme.quota_color(plan.percentage))
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                            spans.push(Span::styled(
+                                format!("/{}", format_credits(plan.total)),
+                                Style::default().fg(theme.text_muted),
+                            ));
+                            Line::from(spans)
                         } else {
-                            (
+                            Line::from(Span::styled(
                                 format!(
                                     "{} {}",
                                     format_credits(q.total_remaining()),
                                     lang.rem_short()
                                 ),
-                                Color::Green,
-                            )
-                        };
-                        (
-                            pt,
-                            pc,
-                            Cow::Owned(format_extra_buckets(
-                                q.addon.as_ref(),
-                                q.org.as_ref(),
-                                lang,
-                            )),
-                            Cow::Owned(format_expiry(q.expires_at, lang)),
-                        )
+                                Style::default().fg(theme.ok),
+                            ))
+                        }
                     } else if snap.state == FetchState::Loading {
-                        (
+                        Line::from(Span::styled(
                             lang.fetching().to_string(),
-                            Color::Cyan,
-                            Cow::Borrowed("-"),
-                            Cow::Borrowed("-"),
-                        )
+                            Style::default().fg(theme.info),
+                        ))
                     } else {
-                        (
+                        Line::from(Span::styled(
                             lang.not_fetched().to_string(),
-                            Color::DarkGray,
-                            Cow::Borrowed("-"),
-                            Cow::Borrowed("-"),
-                        )
+                            Style::default().fg(theme.text_muted),
+                        ))
                     }
                 }
             };
 
-            Row::new([
-                Cell::new(st).style(Style::default().fg(st_color).add_modifier(Modifier::BOLD)),
-                Cell::new(snap.account.name.as_str()).style(if active_eff {
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                }),
-                Cell::new(reg).style(Style::default().fg(reg_color)),
-                Cell::new(identity),
-                Cell::new(plan_text).style(Style::default().fg(plan_color)),
-                Cell::new(extra_text),
-                Cell::new(exp_text),
-            ])
+            let extra_cell = Cell::from(extra_and_expiry_line(snap, lang, theme));
+            let st_cell = Cell::new(format!(" {st}")).style(
+                Style::default()
+                    .fg(st_color)
+                    .add_modifier(Modifier::BOLD),
+            );
+
+            if show_identity {
+                let identity = snap
+                    .account
+                    .cached_profile
+                    .as_ref()
+                    .and_then(|p| p.email.as_deref().or(p.username.as_deref()))
+                    .map_or_else(|| Cow::Owned(mask_key(&snap.account.key)), Cow::Borrowed);
+                let id_cell =
+                    Cell::new(identity).style(Style::default().fg(theme.text_secondary));
+                Row::new([
+                    st_cell,
+                    name_cell,
+                    id_cell,
+                    Cell::from(plan_line),
+                    extra_cell,
+                ])
+            } else {
+                Row::new([st_cell, name_cell, Cell::from(plan_line), extra_cell])
+            }
         });
 
-    let widths = [
-        Constraint::Length(4),
-        Constraint::Length(14),
-        Constraint::Length(5),
-        Constraint::Min(22),
-        Constraint::Length(28),
-        Constraint::Length(22),
-        Constraint::Length(17),
-    ];
+    let widths: Vec<Constraint> = if show_identity {
+        vec![
+            Constraint::Length(3),
+            Constraint::Length(15),
+            Constraint::Min(14),
+            Constraint::Length(24),
+            Constraint::Length(16),
+        ]
+    } else {
+        vec![
+            Constraint::Length(3),
+            Constraint::Min(14),
+            Constraint::Length(23),
+            Constraint::Length(15),
+        ]
+    };
 
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▶ ");
+        .row_highlight_style(theme.selected_row_style())
+        .highlight_symbol(Line::from(Span::styled(
+            "▎",
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        )));
 
     f.render_stateful_widget(table, area, &mut local_state);
+
+    if count > height && height > 0 {
+        let mut sb_state =
+            ScrollbarState::new(count.saturating_sub(height)).position(window_start);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_style(Style::default().fg(accent))
+                .track_style(Style::default().fg(theme.border_subtle)),
+            inner_area,
+            &mut sb_state,
+        );
+    }
 }
 
-// 渲染底部选中账号详情面板（身份、套餐明细、附加额度桶、端点及错误详情）
-fn render_details(f: &mut Frame, area: Rect, app: &TuiApp) {
+fn inspector_status_badge(
+    snap: &AccountSnapshot,
+    app: &TuiApp,
+) -> (&'static str, Color, &'static str) {
     let lang = app.lang;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(lang.tui_details_title());
+    let theme = app.theme;
+    if matches!(snap.state, FetchState::Err(_)) {
+        return (lang.tui_status_error(), theme.err, "✕");
+    }
+    if snap.is_active_effective(&app.process_tokens) {
+        let is_override = app
+            .process_tokens
+            .for_region(snap.account.effective_region())
+            .is_some_and(|p| {
+                app.user_tokens.for_region(snap.account.effective_region()) != Some(p)
+            });
+        if is_override {
+            return (lang.tui_status_active_override(), theme.warn, "●");
+        }
+        return (lang.tui_status_active_synced(), theme.ok, "●");
+    }
+    if snap.is_active_user {
+        return (lang.tui_status_user_env(), theme.info, "◉");
+    }
+    (lang.tui_status_inactive(), theme.text_muted, "·")
+}
+
+fn aligned_meta_line(label: &str, value: String, label_w: usize, theme: Theme) -> Line<'static> {
+    let pad = label_w.saturating_sub(display_width(label));
+    Line::from(vec![
+        Span::styled(
+            format!("{label}{}", " ".repeat(pad)),
+            Style::default().fg(theme.text_muted),
+        ),
+        Span::raw("  "),
+        Span::styled(value, Style::default().fg(theme.text_secondary)),
+    ])
+}
+
+fn bucket_progress_line(
+    label: &str,
+    bucket: &QuotaBucket,
+    label_w: usize,
+    bar_w: usize,
+    theme: Theme,
+) -> Line<'static> {
+    let pad = label_w.saturating_sub(display_width(label));
+    let mut spans = vec![
+        Span::styled(
+            format!("{label}{}", " ".repeat(pad)),
+            Style::default().fg(theme.text_secondary),
+        ),
+        Span::raw(" "),
+    ];
+    spans.extend(theme.smooth_bar_spans(bucket.percentage, bar_w));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
+        format!(
+            "{}/{}",
+            format_credits(bucket.remaining),
+            format_credits(bucket.total)
+        ),
+        Style::default().fg(theme.text_primary),
+    ));
+    spans.push(Span::styled(
+        format!(" ({:.0}%)", bucket.percentage),
+        Style::default().fg(theme.quota_color(bucket.percentage)),
+    ));
+    Line::from(spans)
+}
+
+// 渲染宽屏右侧结构化账号详情 Inspector 面板
+fn render_inspector_wide(f: &mut Frame, area: Rect, app: &TuiApp) {
+    let lang = app.lang;
+    let theme = app.theme;
+    let accent = theme.region_accent(app.active_tab);
+
+    let title_left = Line::from(Span::styled(
+        format!(" {} ", lang.tui_inspector_title()),
+        Style::default()
+            .fg(theme.text_secondary)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let title_right = app.selected_snapshot().map(|s| {
+        Line::from(Span::styled(
+            format!(" {} ", s.account.effective_region().short_tag()),
+            Style::default().fg(accent),
+        ))
+    });
+    let block = theme
+        .panel_block(title_left, title_right, theme.border_muted)
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
 
     let Some(snap) = app.selected_snapshot() else {
-        let p = Paragraph::new(lang.tui_no_selected(app.active_tab.as_region())).block(block);
-        f.render_widget(p, area);
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    lang.tui_no_selected(app.active_tab.as_region()),
+                    Style::default().fg(theme.text_muted),
+                )),
+            ])
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
         return;
     };
 
     let acc = &snap.account;
-    let profile_str = acc
+    let eff_reg = acc.effective_region();
+    let (status_label, status_color, status_icon) = inspector_status_badge(snap, app);
+    let identity = acc
         .cached_profile
         .as_ref()
-        .map(|p| {
-            let user = p.username.as_deref().unwrap_or("-");
-            let mail = p.email.as_deref().unwrap_or("-");
-            format!("{user} <{mail}>")
+        .map(|p| match (&p.username, &p.email) {
+            (Some(u), Some(e)) => format!("{u} <{e}>"),
+            (None, Some(e)) => e.clone(),
+            (Some(u), None) => u.clone(),
+            (None, None) => mask_key(&acc.key),
         })
-        .unwrap_or_else(|| "-".to_string());
-
+        .unwrap_or_else(|| mask_key(&acc.key));
     let tier = acc
         .cached_quota
         .as_ref()
@@ -456,129 +878,452 @@ fn render_details(f: &mut Frame, area: Rect, app: &TuiApp) {
         })
         .unwrap_or("-");
 
-    let mut lines = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled(lang.detail_identity(), Style::default().fg(Color::DarkGray)),
-        Span::raw(profile_str),
-        Span::raw("   "),
-        Span::styled(lang.detail_tier(), Style::default().fg(Color::DarkGray)),
-        Span::raw(tier.to_string()),
-        Span::raw("   "),
-        Span::styled(lang.detail_key(), Style::default().fg(Color::DarkGray)),
-        Span::raw(mask_key(&acc.key)),
-    ]));
-
-    if let Some(q) = &acc.cached_quota {
-        let plan_detail = q
-            .plan
-            .as_ref()
-            .map(|b| {
-                lang.detail_plan_fmt(
-                    &format_credits(b.used),
-                    &format_credits(b.remaining),
-                    &format_credits(b.total),
-                    b.percentage,
-                )
-            })
-            .unwrap_or_else(|| "-".to_string());
-
-        let addon_detail = q
-            .addon
-            .as_ref()
-            .filter(|b| b.available)
-            .map(|b| format!("{}/{}", format_credits(b.remaining), format_credits(b.total)))
-            .unwrap_or_else(|| "-".to_string());
-
-        let org_detail = q
-            .org
-            .as_ref()
-            .filter(|b| b.available)
-            .map(|b| format!("{}/{}", format_credits(b.remaining), format_credits(b.total)))
-            .unwrap_or_else(|| "-".to_string());
-
-        lines.push(Line::from(vec![
-            Span::styled(lang.detail_plan(), Style::default().fg(Color::DarkGray)),
-            Span::raw(plan_detail),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(lang.detail_addon(), Style::default().fg(Color::DarkGray)),
-            Span::raw(addon_detail),
-            Span::raw("   "),
-            Span::styled(lang.detail_org(), Style::default().fg(Color::DarkGray)),
-            Span::raw(org_detail),
-            Span::raw("   "),
-            Span::styled(lang.detail_total_rem(), Style::default().fg(Color::DarkGray)),
+    let mut lines = vec![
+        Line::from(vec![
             Span::styled(
-                format_credits(q.total_remaining()),
+                acc.name.clone(),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(theme.text_primary)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::raw("  "),
+            Span::styled(
+                format!("{status_icon} {status_label}"),
+                Style::default()
+                    .fg(status_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(identity, Style::default().fg(theme.text_secondary)),
+            Span::styled(format!(" · {tier}"), Style::default().fg(theme.text_muted)),
+        ]),
+        Line::from(""),
+    ];
+
+    let label_w = match lang {
+        Language::Zh => 8,
+        Language::En => 8,
+    };
+    let bar_w = if inner.width >= 42 { 10 } else { 7 };
+
+    if let Some(q) = &acc.cached_quota {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format_credits(q.total_remaining()),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {}", lang.tui_credits_rem_suffix()),
+                Style::default().fg(theme.text_secondary),
+            ),
+            Span::styled(
+                format!("  / {}", format_credits(q.total_capacity())),
+                Style::default().fg(theme.text_muted),
+            ),
         ]));
-    } else {
-        lines.push(Line::from(lang.detail_no_quota()));
+        if let Some(plan) = &q.plan {
+            lines.push(bucket_progress_line(
+                lang.tui_bucket_plan(),
+                plan,
+                label_w,
+                bar_w,
+                theme,
+            ));
+        }
+        if let Some(addon) = q
+            .addon
+            .as_ref()
+            .filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0))
+        {
+            lines.push(bucket_progress_line(
+                lang.tui_bucket_addon(),
+                addon,
+                label_w,
+                bar_w,
+                theme,
+            ));
+        }
+        if let Some(org) = q
+            .org
+            .as_ref()
+            .filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0))
+        {
+            lines.push(bucket_progress_line(
+                lang.tui_bucket_org(),
+                org,
+                label_w,
+                bar_w,
+                theme,
+            ));
+        }
+        lines.push(aligned_meta_line(
+            lang.tui_bucket_expires(),
+            format_expiry(q.expires_at, lang),
+            label_w,
+            theme,
+        ));
+    } else if !matches!(snap.state, FetchState::Err(_)) {
+        lines.push(Line::from(Span::styled(
+            lang.detail_no_quota(),
+            Style::default().fg(theme.text_muted),
+        )));
     }
 
-    let note_str = acc.note.as_deref().unwrap_or("-");
+    let rule_w = usize::from(inner.width).min(48);
+    if rule_w > 0 {
+        lines.push(Line::from(Span::styled(
+            "─".repeat(rule_w),
+            Style::default().fg(theme.border_subtle),
+        )));
+    }
+
+    let cli_name = Path::new(app.cli_bin_for(eff_reg))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("qodercli")
+        .to_string();
     let checked_str = acc
         .last_checked_at
         .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_else(|| lang.detail_never().to_string());
 
-    lines.push(Line::from(vec![
-        Span::styled(lang.detail_endpoint(), Style::default().fg(Color::DarkGray)),
-        Span::raw(acc.effective_endpoint()),
-        Span::raw("   "),
-        Span::styled(lang.detail_checked(), Style::default().fg(Color::DarkGray)),
-        Span::raw(checked_str),
-        Span::raw("   "),
-        Span::styled(lang.detail_note(), Style::default().fg(Color::DarkGray)),
-        Span::raw(note_str.to_string()),
-    ]));
+    lines.push(aligned_meta_line(
+        lang.tui_meta_token(),
+        mask_key(&acc.key),
+        label_w,
+        theme,
+    ));
+    lines.push(aligned_meta_line(
+        lang.tui_meta_env(),
+        eff_reg.env_token_key().to_string(),
+        label_w,
+        theme,
+    ));
+    lines.push(aligned_meta_line(
+        lang.tui_meta_cli(),
+        cli_name,
+        label_w,
+        theme,
+    ));
+    lines.push(aligned_meta_line(
+        lang.tui_meta_endpoint(),
+        acc.effective_endpoint(),
+        label_w,
+        theme,
+    ));
+    lines.push(aligned_meta_line(
+        lang.tui_meta_checked(),
+        checked_str,
+        label_w,
+        theme,
+    ));
+    lines.push(aligned_meta_line(
+        lang.tui_meta_note(),
+        acc.note.as_deref().unwrap_or("-").to_string(),
+        label_w,
+        theme,
+    ));
 
     if let FetchState::Err(err) = &snap.state {
+        lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(
-                lang.detail_error(),
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                format!("✕ {}: ", lang.tui_status_error()),
+                Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(err.clone(), Style::default().fg(Color::Red)),
+            Span::styled(err.clone(), Style::default().fg(theme.err)),
         ]));
+        lines.push(Line::from(Span::styled(
+            lang.tui_doctor_tip(&acc.name),
+            Style::default().fg(theme.text_secondary),
+        )));
     }
 
-    let p = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
-    f.render_widget(p, area);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
-// 渲染底栏两行内容：第一行为操作反馈 Toast（或就绪占位），第二行为快捷键提示
+// 渲染窄屏底部紧凑双列详情面板
+fn render_inspector_compact(f: &mut Frame, area: Rect, app: &TuiApp) {
+    let lang = app.lang;
+    let theme = app.theme;
+    let accent = theme.region_accent(app.active_tab);
+
+    let Some(snap) = app.selected_snapshot() else {
+        let block = theme
+            .panel_block(
+                Line::from(Span::styled(
+                    format!(" {} ", lang.tui_inspector_title()),
+                    Style::default().fg(theme.text_secondary),
+                )),
+                None,
+                theme.border_muted,
+            )
+            .padding(Padding::horizontal(1));
+        let p = Paragraph::new(lang.tui_no_selected(app.active_tab.as_region()))
+            .style(Style::default().fg(theme.text_muted))
+            .block(block);
+        f.render_widget(p, area);
+        return;
+    };
+
+    let acc = &snap.account;
+    let title_left = Line::from(Span::styled(
+        format!(" {} ", lang.tui_inspector_compact_title(&acc.name)),
+        Style::default()
+            .fg(theme.text_secondary)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let title_right = Line::from(Span::styled(
+        format!(
+            " {} · {} ",
+            acc.effective_region().short_tag(),
+            mask_key(&acc.key)
+        ),
+        Style::default().fg(theme.text_muted),
+    ));
+    let block = theme
+        .panel_block(title_left, Some(title_right), theme.border_muted)
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let identity = acc
+        .cached_profile
+        .as_ref()
+        .and_then(|p| p.email.clone().or_else(|| p.username.clone()))
+        .unwrap_or_else(|| mask_key(&acc.key));
+    let tier = acc
+        .cached_quota
+        .as_ref()
+        .and_then(|q| q.user_type.as_deref())
+        .unwrap_or("-");
+
+    if inner.width >= 60 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(48),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .split(inner);
+
+        let left_lines = vec![
+            aligned_meta_line(lang.tui_meta_cli(), format!("{identity} ({tier})"), 5, theme),
+            aligned_meta_line(lang.tui_meta_endpoint(), acc.effective_endpoint(), 5, theme),
+            aligned_meta_line(
+                lang.tui_meta_note(),
+                acc.note.as_deref().unwrap_or("-").to_string(),
+                5,
+                theme,
+            ),
+        ];
+        f.render_widget(Paragraph::new(left_lines).wrap(Wrap { trim: true }), cols[0]);
+
+        let sep: Vec<Line> = (0..inner.height)
+            .map(|_| Line::from(Span::styled("│", Style::default().fg(theme.border_subtle))))
+            .collect();
+        f.render_widget(Paragraph::new(sep), cols[1]);
+
+        let mut right_lines = Vec::new();
+        if let FetchState::Err(err) = &snap.state {
+            right_lines.push(Line::from(Span::styled(
+                format!("✕ {err}"),
+                Style::default().fg(theme.err),
+            )));
+            right_lines.push(Line::from(Span::styled(
+                lang.tui_doctor_tip(&acc.name),
+                Style::default().fg(theme.text_secondary),
+            )));
+        } else if let Some(q) = &acc.cached_quota {
+            right_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} ", lang.tui_rem_short_label()),
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(
+                    format!("{} {}", format_credits(q.total_remaining()), lang.credits_unit()),
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {}", format_expiry(q.expires_at, lang)),
+                    Style::default().fg(theme.text_secondary),
+                ),
+            ]));
+            if let Some(plan) = &q.plan {
+                right_lines.push(bucket_progress_line(
+                    lang.tui_bucket_plan(),
+                    plan,
+                    6,
+                    8,
+                    theme,
+                ));
+            }
+            let extra = available_extra_credits(q.addon.as_ref(), q.org.as_ref());
+            if extra > 0.0 {
+                right_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{}: ", lang.tui_bucket_addon()),
+                        Style::default().fg(theme.text_muted),
+                    ),
+                    Span::styled(
+                        format!("+{}", format_credits(extra)),
+                        Style::default().fg(theme.info),
+                    ),
+                ]));
+            }
+        } else {
+            right_lines.push(Line::from(Span::styled(
+                lang.detail_no_quota(),
+                Style::default().fg(theme.text_muted),
+            )));
+        }
+        let right_rect = Rect::new(
+            cols[2].x.saturating_add(1),
+            cols[2].y,
+            cols[2].width.saturating_sub(1),
+            cols[2].height,
+        );
+        f.render_widget(Paragraph::new(right_lines).wrap(Wrap { trim: true }), right_rect);
+    } else {
+        let mut lines = vec![Line::from(Span::styled(
+            format!("{identity} ({tier})"),
+            Style::default().fg(theme.text_secondary),
+        ))];
+        if let Some(q) = &acc.cached_quota {
+            lines.push(Line::from(Span::styled(
+                format!("{} {}", format_credits(q.total_remaining()), lang.credits_unit()),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let FetchState::Err(err) = &snap.state {
+            lines.push(Line::from(Span::styled(
+                format!("✕ {err}"),
+                Style::default().fg(theme.err),
+            )));
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    }
+}
+
+fn truncate_to_display_width(s: &str, max_w: usize) -> String {
+    if display_width(s) <= max_w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let target = max_w.saturating_sub(1);
+    for ch in s.chars() {
+        let cw = if ch.is_ascii() { 1 } else { 2 };
+        if used + cw > target {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    if max_w > 0 {
+        out.push('…');
+    }
+    out
+}
+
+// 渲染底栏两行内容：第一行为操作反馈 Toast（或上下文微提示），第二行为优先序列化的反色键帽栏（保证 `? 帮助` 与 `q 退出` 不被裁切）
 fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
     let lang = app.lang;
+    let theme = app.theme;
+    let tab = app.active_tab;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
 
+    let max_toast_w = usize::from(area.width).saturating_sub(3);
     let toast_line = if let Some((msg, is_err, _)) = &app.toast {
-        Line::from(Span::styled(
-            format!(" {msg}"),
-            Style::default().fg(if *is_err { Color::Red } else { Color::Green }),
-        ))
+        let (icon, color) = if *is_err {
+            (" ✗ ", theme.err)
+        } else {
+            (" ✓ ", theme.ok)
+        };
+        Line::from(vec![
+            Span::styled(icon, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                truncate_to_display_width(msg, max_toast_w),
+                Style::default().fg(color),
+            ),
+        ])
     } else {
         Line::from(Span::styled(
-            lang.ready_text(),
-            Style::default().fg(Color::DarkGray),
+            format!(
+                " {}",
+                truncate_to_display_width(&lang.tui_idle_hint(app.active_cli_bin()), max_toast_w)
+            ),
+            Style::default().fg(theme.text_muted),
         ))
     };
     f.render_widget(Paragraph::new(toast_line), chunks[0]);
 
-    let keys_line = Line::from(Span::styled(
-        app.hotkeys.as_str(),
-        Style::default().fg(Color::Cyan),
-    ));
-    f.render_widget(Paragraph::new(keys_line), chunks[1]);
+    let right_spans = vec![
+        theme.kbd_span("?", false, tab),
+        Span::styled(
+            format!(" {}  ", lang.tui_key_help()),
+            Style::default().fg(theme.text_secondary),
+        ),
+        theme.kbd_span("q", false, tab),
+        Span::styled(
+            format!(" {} ", lang.tui_key_quit()),
+            Style::default().fg(theme.text_secondary),
+        ),
+    ];
+    let right_w = line_width(&right_spans);
+    let avail_left = usize::from(area.width).saturating_sub(right_w + 1);
+
+    let items = [
+        ("Enter", lang.tui_key_switch(), true),
+        ("x", lang.tui_key_run(), false),
+        ("b", lang.tui_key_best(), false),
+        ("r", lang.tui_key_refresh(), false),
+        ("a", lang.tui_key_add(), false),
+        ("d", lang.tui_key_del(), false),
+        ("s", lang.tui_key_sort(), false),
+        ("Tab", lang.tui_key_tab(), false),
+    ];
+
+    let mut left_spans = vec![Span::raw(" ")];
+    let mut used_w = 1usize;
+    for (k, label, primary) in items {
+        let item_w = display_width(k) + 2 + 1 + display_width(label) + 2;
+        if used_w + item_w > avail_left {
+            break;
+        }
+        left_spans.push(theme.kbd_span(k, primary, tab));
+        left_spans.push(Span::styled(
+            format!(" {label}  "),
+            Style::default().fg(theme.text_secondary),
+        ));
+        used_w += item_w;
+    }
+
+    let footer_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(right_w.min(usize::from(area.width)) as u16),
+        ])
+        .split(chunks[1]);
+    f.render_widget(Paragraph::new(Line::from(left_spans)), footer_cols[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+        footer_cols[1],
+    );
 }
 
-// 计算水平按百分比、垂直固定高度的居中矩形区域，用于渲染模态弹窗
+// 计算水平按百分比、垂直固定高度的居中矩形区域，用于渲染模态弹窗（供现有单测验证）
+#[cfg(test)]
 pub(super) fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -599,46 +1344,111 @@ pub(super) fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-// 粗略估算终端字符显示宽度（ASCII 占 1 列，非 ASCII 字符如中文按 2 列计算），用于对齐弹窗表单标签
-pub(super) fn display_width(s: &str) -> usize {
-    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+// 估算终端字符显示宽度（ASCII 与符号/箭头占 1 列，CJK/全角/Emoji 占 2 列）
+fn char_display_width(c: char) -> usize {
+    if c.is_ascii() {
+        return 1;
+    }
+    match c as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3040..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6F
+        | 0xFF01..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x2FFFD
+        | 0x30000..=0x3FFFD => 2,
+        _ => 1,
+    }
 }
 
-// 渲染“确认删除”二次确认弹窗
-fn render_delete_modal(f: &mut Frame, area: Rect, name: &str, lang: Language) {
-    let popup = centered_rect(54, 7, area);
+pub(super) fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+// 渲染“确认删除”二次确认弹窗（含账号摘要与生效状态提醒）
+fn render_delete_modal(f: &mut Frame, area: Rect, name: &str, app: &TuiApp) {
+    let lang = app.lang;
+    let theme = app.theme;
+    let snap = app.snapshots.iter().find(|s| s.account.name == name);
+    let is_active = snap
+        .is_some_and(|s| s.is_active_effective(&app.process_tokens) || s.is_active_user);
+
+    let popup = centered_rect_clamped(44, 62, 58, if is_active { 11 } else { 9 }, area);
     f.render_widget(Clear, popup);
+
+    let title_left = Line::from(Span::styled(
+        format!(" ⚠ {} ", lang.modal_del_title().trim()),
+        Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+    ));
+    let block = theme.modal_block(title_left, None, theme.err);
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
 
     let suffix = match lang {
         Language::Zh => " 吗？",
         Language::En => "?",
     };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(""),
         Line::from(vec![
-            Span::raw(lang.modal_del_prompt()),
+            Span::raw(lang.modal_del_prompt().trim_start()),
             Span::styled(
                 format!("'{name}'"),
                 Style::default()
-                    .fg(Color::Red)
+                    .fg(theme.err)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(suffix),
         ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            lang.modal_del_hint(),
-            Style::default().fg(Color::Yellow),
-        )),
     ];
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(lang.modal_del_title())
-        .border_style(Style::default().fg(Color::Red));
+    if let Some(s) = snap {
+        let reg = s.account.effective_region().short_tag();
+        let masked = mask_key(&s.account.key);
+        let rem = format_credits(s.remaining_credits());
+        lines.push(Line::from(Span::styled(
+            format!(" {reg} · {masked} · {rem} {} ", lang.credits_unit()),
+            Style::default()
+                .fg(theme.text_secondary)
+                .bg(theme.bg_selected),
+        )));
+    }
 
-    f.render_widget(Paragraph::new(lines).block(block), popup);
+    if is_active {
+        lines.push(Line::from(Span::styled(
+            format!("⚠ {}", lang.modal_del_active_warning()),
+            Style::default().fg(theme.warn),
+        )));
+    }
+
+    let rule_w = usize::from(inner.width);
+    if rule_w > 0 {
+        lines.push(Line::from(Span::styled(
+            "─".repeat(rule_w),
+            Style::default().fg(theme.border_subtle),
+        )));
+    }
+
+    lines.push(Line::from(vec![
+        theme.kbd_span("Esc/n", false, app.active_tab),
+        Span::styled(
+            format!(" {}   ", lang.modal_del_cancel_label()),
+            Style::default().fg(theme.text_secondary),
+        ),
+        theme.kbd_span("y/Enter", false, app.active_tab),
+        Span::styled(
+            format!(" {}", lang.modal_del_confirm_label()),
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 #[cfg(test)]
@@ -675,5 +1485,170 @@ mod tests {
         assert_eq!(popup.height, 10);
         assert_eq!(popup.x, 25);
         assert_eq!(popup.y, 15);
+    }
+
+    fn build_rich_test_app(lang: Language) -> crate::tui::state::TuiApp {
+        use crate::models::{AccountProfile, QuotaBucket, QuotaUsage};
+        use crate::tui::theme::{ColorMode, Theme};
+
+        let mut work = crate::tui::tests::account("work-main", Region::Global);
+        work.key = "pt-work-1234567890abcdef".to_string();
+        work.note = Some("Primary work pool".to_string());
+        work.cached_profile = Some(AccountProfile {
+            username: Some("Alice".to_string()),
+            email: Some("alice@acme.dev".to_string()),
+            user_id: Some("u-1".to_string()),
+            user_type: Some("personal_pro".to_string()),
+        });
+        work.cached_quota = Some(QuotaUsage {
+            user_id: Some("u-1".to_string()),
+            user_type: Some("personal_pro".to_string()),
+            usage_type: Some("credits".to_string()),
+            is_quota_exceeded: false,
+            expires_at: Some(Utc::now() + chrono::Duration::days(15)),
+            plan: Some(QuotaBucket {
+                total: 3000.0,
+                used: 1350.0,
+                remaining: 1650.0,
+                percentage: 45.0,
+                unit: "credits".to_string(),
+                available: true,
+            }),
+            addon: Some(QuotaBucket {
+                total: 500.0,
+                used: 0.0,
+                remaining: 500.0,
+                percentage: 0.0,
+                unit: "credits".to_string(),
+                available: true,
+            }),
+            org: None,
+        });
+
+        let mut broken = crate::tui::tests::account("broken-key", Region::Global);
+        broken.key = "pt-broken-1234567890".to_string();
+
+        let (mut app, _) = crate::tui::tests::test_app(vec![work.clone(), broken]);
+        app.lang = lang;
+        app.theme = Theme::from_mode(ColorMode::TrueColor);
+        app.process_tokens.global = Some(work.key.clone());
+        app.user_tokens.global = Some(work.key);
+        app.snapshots[0].is_active_process = true;
+        app.snapshots[0].is_active_user = true;
+        app.snapshots[0].state = FetchState::Ok;
+        app.snapshots[1].state = FetchState::Err("exchange HTTP 401".to_string());
+        app
+    }
+
+    fn render_to_string(app: &mut crate::tui::state::TuiApp, width: u16, height: u16) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_ui(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            let mut row = String::new();
+            let mut x = 0u16;
+            while x < width {
+                if let Some(cell) = buf.cell((x, y)) {
+                    let sym = cell.symbol();
+                    row.push_str(sym);
+                    let w = (display_width(sym) as u16).max(1);
+                    x = x.saturating_add(w);
+                } else {
+                    x += 1;
+                }
+            }
+            out.push_str(row.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn headless_wide_and_compact_render_in_zh_and_en() {
+        for lang in [Language::Zh, Language::En] {
+            let mut app = build_rich_test_app(lang);
+
+            let wide = render_to_string(&mut app, 132, 32);
+            assert!(wide.contains("work-main"), "wide should show account name:\n{wide}");
+            assert!(wide.contains("alice@acme.dev"), "wide should show identity:\n{wide}");
+            assert!(
+                wide.contains(lang.tui_inspector_title()),
+                "wide should show inspector title:\n{wide}"
+            );
+            assert!(
+                wide.contains(lang.tui_key_help()),
+                "wide footer should show help keycap:\n{wide}"
+            );
+
+            let compact = render_to_string(&mut app, 88, 26);
+            assert!(compact.contains("work-main"), "compact should show account:\n{compact}");
+            assert!(
+                compact.contains(&lang.tui_inspector_compact_title("work-main")),
+                "compact should show compact details title:\n{compact}"
+            );
+            assert!(
+                compact.contains(lang.tui_key_help()),
+                "compact footer should preserve help keycap:\n{compact}"
+            );
+
+            let tiny = render_to_string(&mut app, 56, 16);
+            assert!(tiny.contains("work-main"), "tiny should still render table:\n{tiny}");
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_modals_render_all_states_without_panic() {
+        use crate::tui::modal_add::{AddField, AddModalState};
+
+        let mut app = build_rich_test_app(Language::Zh);
+
+        // 1. Add modal: masked & revealed
+        app.modal = Modal::Add(AddModalState {
+            name: "demo".to_string(),
+            key: "pt-reveal-secret-999".to_string(),
+            region: Region::Global,
+            note: String::new(),
+            focus: AddField::Key,
+            reveal_key: false,
+            error: None,
+        });
+        let masked_screen = render_to_string(&mut app, 120, 30);
+        assert!(!masked_screen.contains("pt-reveal-secret-999"));
+        assert!(masked_screen.contains("••••"));
+
+        if let Modal::Add(ref mut st) = app.modal {
+            st.reveal_key = true;
+        }
+        let revealed_screen = render_to_string(&mut app, 120, 30);
+        assert!(revealed_screen.contains("pt-reveal-secret-999"));
+
+        // 2. RunDir modal
+        app.open_run_dir_modal(app.snapshots[0].account.clone());
+        let rundir_screen = render_to_string(&mut app, 120, 30);
+        assert!(rundir_screen.contains("work-main"));
+        assert!(rundir_screen.contains("Ctrl+O"));
+
+        // 3. Delete modal on active account shows warning
+        app.modal = Modal::ConfirmDelete {
+            name: "work-main".to_string(),
+        };
+        let del_screen = render_to_string(&mut app, 120, 30);
+        let del_flat = del_screen.replace('\n', " ");
+        assert!(del_screen.contains("work-main"), "delete modal:\n{del_screen}");
+        assert!(
+            del_flat.contains(Language::Zh.modal_del_active_warning()),
+            "delete modal should warn on active account:\n{del_screen}"
+        );
+
+        // 4. Help modal
+        app.modal = Modal::Help;
+        let help_screen = render_to_string(&mut app, 120, 30);
+        assert!(help_screen.contains(Language::Zh.modal_help_title()));
+        assert!(help_screen.contains(Language::Zh.modal_help_sec_legend()));
     }
 }
