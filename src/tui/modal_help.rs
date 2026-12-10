@@ -59,6 +59,7 @@ pub(super) fn render_help_modal(f: &mut Frame, area: Rect, app: &TuiApp) {
         shortcut_row("↑↓ / j k", lang.modal_help_nav_move(), 14, theme),
         shortcut_row("s", lang.modal_help_nav_sort(), 14, theme),
         shortcut_row("l", lang.modal_help_nav_lang(), 14, theme),
+        shortcut_row("p", lang.proxy_title(), 14, theme),
         Line::from(""),
         Line::from(Span::styled(lang.modal_help_sec_acct(), sec_style)),
         shortcut_row("a", lang.modal_help_acct_add(), 14, theme),

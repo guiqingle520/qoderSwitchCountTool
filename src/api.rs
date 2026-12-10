@@ -83,9 +83,11 @@ pub struct QoderClient {
 
 impl QoderClient {
     /// 创建异步 HTTP 客户端，强制最小超时 3 秒以避免网络波动误判。
-    pub fn new(timeout_secs: u64) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs.max(3)))
+    pub fn new(settings: &crate::models::AppSettings, lang: crate::i18n::Language) -> Result<Self> {
+        let http = settings
+            .proxy
+            .http_builder(lang)?
+            .timeout(Duration::from_secs(settings.timeout_secs.max(3)))
             .user_agent(USER_AGENT)
             .build()?;
         Ok(Self { http })

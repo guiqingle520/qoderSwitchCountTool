@@ -440,6 +440,11 @@ fn for_each_account_key(
 
 // 序列化前对所有账号密钥做透明加密
 fn encrypt_keys_in_place(value: &mut serde_json::Value) -> Result<()> {
+    if let Some(address) = value.pointer_mut("/settings/proxy/address") {
+        if let Some(plain) = address.as_str() {
+            *address = encrypt_key(plain)?.into();
+        }
+    }
     for_each_account_key(value, |_idx, _label, key| {
         *key = encrypt_key(key)?;
         Ok(())
@@ -452,6 +457,13 @@ fn encrypt_keys_in_place(value: &mut serde_json::Value) -> Result<()> {
 // 否则用户面对「Failed to decode base64 DPAPI payload」无法判断该修哪一个账号。
 fn decrypt_keys_in_place(value: &mut serde_json::Value, config_path: &Path) -> Result<()> {
     let lang = Language::effective();
+    if let Some(address) = value.pointer_mut("/settings/proxy/address") {
+        if let Some(stored) = address.as_str() {
+            *address = decrypt_key(stored)
+                .with_context(|| lang.proxy_read_failed(&config_path.display().to_string()))?
+                .into();
+        }
+    }
     for_each_account_key(value, |_idx, label, key| {
         *key = decrypt_key(key).with_context(|| {
             lang.cli_err_decrypt_account_key(

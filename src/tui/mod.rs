@@ -15,6 +15,7 @@ mod frame_trace;
 mod modal_add;
 mod modal_help;
 mod modal_import;
+mod modal_proxy;
 mod modal_run_dir;
 mod paste;
 mod render;
@@ -283,12 +284,25 @@ async fn run_frames(
         while let Some(message) = first_message.take().or_else(|| messages.try_recv().ok()) {
             event_count += 1;
             match message {
-                TuiMessage::AccountUpdated { name, key, result } => {
-                    app.apply_update(&name, &key, *result);
-                    dirty = true;
+                TuiMessage::AccountUpdated {
+                    proxy_revision,
+                    name,
+                    key,
+                    result,
+                } => {
+                    if proxy_revision == app.proxy_revision {
+                        app.apply_update(&name, &key, *result);
+                        dirty = true;
+                    }
                 }
-                TuiMessage::UpdateChecked { result, manual } => {
-                    dirty |= app.apply_update_check(result, manual);
+                TuiMessage::UpdateChecked {
+                    proxy_revision,
+                    result,
+                    manual,
+                } => {
+                    if proxy_revision == app.proxy_revision {
+                        dirty |= app.apply_update_check(result, manual);
+                    }
                 }
                 TuiMessage::CliBinResolved { tab, revision, bin } => {
                     dirty |= app.apply_cli_bin(tab, revision, bin);
@@ -370,6 +384,7 @@ fn dispatch_paste(app: &mut TuiApp, text: &str) -> bool {
     match app.modal {
         Modal::Add(_) => app.handle_add_modal_paste(text),
         Modal::Import(_) => app.handle_import_paste(text),
+        Modal::Proxy(_) => app.handle_proxy_paste(text),
         Modal::RunDir(_) => app.handle_run_dir_modal_paste(text),
         Modal::None | Modal::ConfirmDelete { .. } | Modal::ConfirmUpdate { .. } | Modal::Help => {
             return false;
@@ -387,7 +402,7 @@ fn normalize_shortcut_char(c: char) -> char {
     mapped.to_ascii_lowercase()
 }
 
-fn paste_burst(events: &[Event]) -> Option<(usize, String)> {
+fn paste_burst(events: &[Event], keep_newlines: bool) -> Option<(usize, String)> {
     let candidate = |key: &KeyEvent| match key.code {
         KeyCode::Char(ch) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => Some(ch),
         KeyCode::Tab if key.modifiers.is_empty() => Some('\t'),
@@ -416,7 +431,7 @@ fn paste_burst(events: &[Event]) -> Option<(usize, String)> {
             Event::Key(key) if key.kind != KeyEventKind::Release => candidate(key),
             _ => None,
         })
-        .filter(|&ch| ch != '\n')
+        .filter(|&ch| keep_newlines || ch != '\n')
         .collect();
     Some((len, text))
 }
@@ -429,7 +444,9 @@ fn dispatch_input_batch(
 ) -> Option<TuiExitAction> {
     while let Some((event, rest)) = events.split_first() {
         if merge_paste && app.modal_accepts_text_paste() {
-            if let Some((len, text)) = paste_burst(events) {
+            let keep_newlines =
+                matches!(&app.modal, Modal::Proxy(state) if state.accepts_bypass_input());
+            if let Some((len, text)) = paste_burst(events, keep_newlines) {
                 *dirty |= dispatch_paste(app, &text);
                 events = &events[len..];
                 continue;
@@ -461,7 +478,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                     key.code,
                     KeyCode::Char(c) if matches!(normalize_shortcut_char(c), 'j' | 'k')
                 ),
-                Modal::Add(_) | Modal::Import(_) | Modal::RunDir(_) => matches!(
+                Modal::Add(_) | Modal::Import(_) | Modal::RunDir(_) | Modal::Proxy(_) => matches!(
                     key.code,
                     KeyCode::Char(_)
                         | KeyCode::Backspace
@@ -497,6 +514,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
     match app.modal {
         Modal::Add(_) => app.handle_add_modal_key(key),
         Modal::Import(_) => app.handle_import_key(key),
+        Modal::Proxy(_) => app.handle_proxy_key(key),
         Modal::ConfirmDelete { .. } => app.handle_delete_modal_key(key),
         Modal::ConfirmUpdate { ref tag } => match key.code {
             KeyCode::Char(c) if !has_ctrl_or_alt && normalize_shortcut_char(c) == 'y' => {
@@ -536,6 +554,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
             KeyCode::Char(c) if !has_ctrl_or_alt => match normalize_shortcut_char(c) {
                 'q' => return Some(TuiExitAction::Quit),
                 '?' => app.modal = Modal::Help,
+                'p' => app.open_proxy_modal(),
                 '1' => app.set_active_tab(state::RegionTab::Global),
                 '2' => app.set_active_tab(state::RegionTab::China),
                 'k' => app.move_selection(-1),
@@ -608,12 +627,66 @@ mod tests {
             accounts,
             ..AppConfig::default()
         };
-        let app = TuiApp::new(config, Language::En, QoderClient::new(3).unwrap(), tx);
+        let client = QoderClient::new(&config.settings, Language::En).unwrap();
+        let app = TuiApp::new(config, Language::En, client, tx);
         (app, rx)
     }
 
     pub(super) fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn proxy_modal_validates_saves_and_cancels() {
+        use crate::proxy::ProxyMode;
+
+        let (mut app, _) = test_app(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let save_path = path.clone();
+        app.saver = save::ConfigSaver::with_writer(app.tx.clone(), move |config| {
+            crate::store::save_config_to(&save_path, config)
+        });
+        let mut dirty = false;
+        let open_manual = [
+            key(KeyCode::Char('p')),
+            key(KeyCode::Right),
+            key(KeyCode::Enter),
+        ];
+        dispatch_input_batch(&mut app, &open_manual, false, &mut dirty);
+        assert!(matches!(app.modal, Modal::Proxy(_)));
+        assert_eq!(app.config.settings.proxy.mode, ProxyMode::Environment);
+
+        let address = "http://user:p%40ss@localhost:7890";
+        dispatch_input_batch(
+            &mut app,
+            &[
+                Event::Paste(address.into()),
+                key(KeyCode::Tab),
+                Event::Paste("localhost\n*.example.com".into()),
+                key(KeyCode::Enter),
+            ],
+            false,
+            &mut dirty,
+        );
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.config.settings.proxy.mode, ProxyMode::Manual);
+        assert_eq!(app.config.settings.proxy.bypass, "localhost,*.example.com");
+        assert_eq!(app.proxy_revision, 1);
+
+        let cancel_direct = [
+            key(KeyCode::Char('p')),
+            key(KeyCode::Right),
+            key(KeyCode::Esc),
+        ];
+        dispatch_input_batch(&mut app, &cancel_direct, false, &mut dirty);
+        assert_eq!(app.config.settings.proxy.mode, ProxyMode::Manual);
+        assert_eq!(app.proxy_revision, 1);
+        app.saver.flush().await.unwrap();
+        let saved = crate::store::load_config_from(&path).unwrap();
+        assert_eq!(saved.settings.proxy, app.config.settings.proxy);
+        #[cfg(windows)]
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(address));
     }
 
     #[tokio::test]

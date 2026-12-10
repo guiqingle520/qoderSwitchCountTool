@@ -52,6 +52,7 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut TuiApp) {
         Modal::None => {}
         Modal::Add(state) => render_add_modal(f, area, state, app.lang, app.theme),
         Modal::Import(state) => render_import_modal(f, area, app, state),
+        Modal::Proxy(state) => super::modal_proxy::render_proxy_modal(f, area, state, app),
         Modal::ConfirmDelete { name } => render_delete_modal(f, area, name, app),
         Modal::ConfirmUpdate { tag } => render_update_modal(f, area, tag, app),
         Modal::RunDir(state) => render_run_dir_modal(f, area, state, app.lang, app.theme),
@@ -1292,6 +1293,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
         ("l", lang.tui_key_language(), false),
         ("u", lang.tui_key_update(), false),
         ("c", lang.tui_key_clear(), false),
+        ("p", lang.tui_key_proxy(), false),
         ("i", lang.tui_key_import(), false),
         ("b", lang.tui_key_best(), false),
         ("r", lang.tui_key_refresh(), false),
@@ -1354,7 +1356,7 @@ pub(super) fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
 }
 
 // 估算终端字符显示宽度（ASCII 与符号/箭头占 1 列，CJK/全角/Emoji 占 2 列）
-fn char_display_width(c: char) -> usize {
+pub(super) fn char_display_width(c: char) -> usize {
     if c.is_ascii() {
         return 1;
     }
@@ -1651,6 +1653,23 @@ mod tests {
                 assert!(footer.contains(&format!(" c  {}", lang.tui_key_clear())));
             }
             assert!(wide.lines().last().unwrap().contains(&format!(" i  {}", lang.tui_key_import())));
+
+            let proxy_address = "http://user:secret@localhost:7890";
+            app.config.settings.proxy = crate::proxy::ProxySettings {
+                mode: crate::proxy::ProxyMode::Manual,
+                address: proxy_address.to_owned(),
+                bypass: "*.example.com".to_owned(),
+            };
+            app.open_proxy_modal();
+            let proxy = render_to_string(&mut app, 56, 16);
+            assert!(proxy.contains(lang.proxy_title()));
+            assert!(proxy.contains("*.example.com"));
+            assert!(!proxy.contains("secret"));
+            app.handle_proxy_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::F(2),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+            assert!(render_to_string(&mut app, 56, 16).contains(proxy_address));
 
             app.modal = Modal::Import(Default::default());
             for (width, height) in [(88, 26), (56, 16)] {

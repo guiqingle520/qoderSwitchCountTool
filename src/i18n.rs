@@ -37,6 +37,93 @@ pub enum Language {
 }
 
 impl Language {
+    pub fn tui_key_proxy(self) -> &'static str {
+        match self {
+            Self::Zh => "代理",
+            Self::En => "Proxy",
+        }
+    }
+
+    pub fn proxy_title(self) -> &'static str {
+        match self {
+            Self::Zh => "网络代理",
+            Self::En => "Network proxy",
+        }
+    }
+
+    pub fn proxy_mode(self, mode: crate::proxy::ProxyMode) -> &'static str {
+        use crate::proxy::ProxyMode::*;
+        match (self, mode) {
+            (Self::Zh, Environment) => "跟随环境",
+            (Self::Zh, Manual) => "手动配置",
+            (Self::Zh, Direct) => "直连",
+            (Self::En, Environment) => "Use environment",
+            (Self::En, Manual) => "Manual",
+            (Self::En, Direct) => "Direct",
+        }
+    }
+
+    pub fn proxy_fields(self) -> [&'static str; 5] {
+        match self {
+            Self::Zh => [
+                "代理地址",
+                "绕过代理的地址",
+                "HTTP / HTTPS / SOCKS5 · 需填写端口",
+                "逗号或换行分隔 · 支持域名、IP 和 *",
+                "显示/隐藏",
+            ],
+            Self::En => [
+                "Proxy URL",
+                "Bypass addresses",
+                "HTTP / HTTPS / SOCKS5 · Port required",
+                "Comma or newline separated · Domains, IPs and *",
+                "Show/hide",
+            ],
+        }
+    }
+
+    pub fn proxy_hint(self, mode: crate::proxy::ProxyMode) -> &'static str {
+        use crate::proxy::ProxyMode::*;
+        match (self, mode) {
+            (Self::Zh, Environment) => "使用 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 和 NO_PROXY。",
+            (Self::Zh, Manual) => "用户名和密码中的特殊字符需使用百分号编码。",
+            (Self::Zh, Direct) => "qsw 直接连接 OpenAPI 和 GitHub Releases。",
+            (Self::En, Environment) => "Uses HTTP_PROXY / HTTPS_PROXY / ALL_PROXY and NO_PROXY.",
+            (Self::En, Manual) => "Percent-encode special characters in credentials.",
+            (Self::En, Direct) => "Connects directly to OpenAPI and GitHub Releases.",
+        }
+    }
+
+    pub fn proxy_keys(self, manual: bool) -> &'static str {
+        match (self, manual) {
+            (Self::Zh, true) => "Tab 切换字段 · Ctrl+U 清空 · Enter 保存 · Esc 取消",
+            (Self::Zh, false) => "Enter 保存 · Esc 取消",
+            (Self::En, true) => "Tab Fields · Ctrl+U Clear · Enter Save · Esc Cancel",
+            (Self::En, false) => "Enter Save · Esc Cancel",
+        }
+    }
+
+    pub fn proxy_applied(self) -> &'static str {
+        match self {
+            Self::Zh => "代理设置已应用",
+            Self::En => "Proxy settings applied",
+        }
+    }
+
+    pub fn proxy_invalid_address(self) -> &'static str {
+        match self {
+            Self::Zh => "请输入带端口的有效 HTTP / HTTPS / SOCKS5 代理地址。",
+            Self::En => "Enter a valid HTTP / HTTPS / SOCKS5 proxy URL with a port.",
+        }
+    }
+
+    pub fn proxy_read_failed(self, path: &str) -> String {
+        match self {
+            Self::Zh => format!("无法解密配置文件 {path} 中的代理地址"),
+            Self::En => format!("Failed to decrypt the proxy URL in {path}"),
+        }
+    }
+
     /// 在简体中文与英文之间切换。
     pub fn toggle(self) -> Self {
         match self {

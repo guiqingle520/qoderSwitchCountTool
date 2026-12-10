@@ -201,6 +201,7 @@ eval "$(qsw env --clear --shell bash)"
 | `s` | 循环切换排序方式（剩余积分 / 别名 / 使用率 / 区域） |
 | `c` | 清除当前页签对应区域的 User 级 PAT（`QODER_PERSONAL_ACCESS_TOKEN` 或 `QODERCN_PERSONAL_ACCESS_TOKEN`） |
 | `u` | 检查新版本，或重新打开更新确认窗口 |
+| `p` | 打开网络代理设置 |
 | `l` | 切换简体中文 / English 界面并保存 |
 | `?` | 打开全量快捷键与状态符号图例帮助浮层 |
 | `q` / `Esc` / `Ctrl+C` | 退出面板 |
@@ -228,6 +229,18 @@ TUI 检测到新版本会显示当前和可用版本。按 `y` 确认安装，�
 
 - `accounts.json`：已保存账号、额度缓存与工具设置（类 Unix 下以 `0600` 权限写入）。
 - `update-check.json`：最近一次版本检测缓存。
+
+### 网络代理
+
+运行 `qsw` 后按 `p`。用 `←` / `→` 切换模式，按 `Enter` 保存，或按 `Esc` 取消。
+
+- **跟随环境（默认）** 使用 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY` 环境变量。
+- **手动配置** 按 `Tab` 切换输入框。填写带端口的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 地址，例如 `http://127.0.0.1:7890`。支持 `用户名:密码@`，其中的特殊字符需用百分号编码。地址默认隐藏，按 `F2` 切换显隐。
+- **直连** 忽略代理环境变量。
+
+手动模式的绕过规则可以用逗号或换行分隔。`example.com` 匹配该域名及其子域名，`127.0.0.1` 精确匹配 IP，`*.example.com` 匹配子域名，单独的 `*` 绕过所有地址。
+
+设置保存到 `accounts.json`，适用于 qsw 发出的 OpenAPI 请求和 GitHub 更新请求。qsw 启动的 `qodercli` / `qoderclicn` 使用各自的代理设置。Windows 上的代理地址随配置使用 DPAPI 加密。
 
 ### 密钥本地加密（Windows DPAPI）
 
