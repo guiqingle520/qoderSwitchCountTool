@@ -64,6 +64,9 @@ pub(super) fn render_help_modal(f: &mut Frame, area: Rect, app: &TuiApp) {
         shortcut_row("a", lang.modal_help_acct_add(), 14, theme),
         shortcut_row("d / Del", lang.modal_help_acct_del(), 14, theme),
         shortcut_row("r", lang.modal_help_acct_refresh(), 14, theme),
+        Line::from(""),
+        shortcut_row("q / Esc", lang.modal_help_quit(), 14, theme),
+        shortcut_row("Ctrl+C / Ctrl+Q", lang.modal_help_quit(), 14, theme),
     ];
 
     let right_lines = vec![
