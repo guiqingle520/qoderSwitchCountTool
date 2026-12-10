@@ -1057,6 +1057,13 @@ impl Language {
         }
     }
 
+    pub fn toast_ime_hint(self) -> &'static str {
+        match self {
+            Language::Zh => "检测到中文/全角输入，请切换英文输入法后使用快捷键",
+            Language::En => "Non-ASCII key received — switch to English input method for shortcuts",
+        }
+    }
+
     // === 在线版本检测与更新提示文案 ===
 
     pub fn tui_update_badge(self, tag: &str) -> String {
