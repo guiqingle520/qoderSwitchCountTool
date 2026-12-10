@@ -1285,12 +1285,16 @@ fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
     let items = [
         ("Enter", lang.tui_key_switch(), true),
         ("x", lang.tui_key_run(), false),
+        ("l", lang.tui_key_language(), false),
+        ("u", lang.tui_key_update(), false),
+        ("c", lang.tui_key_clear(), false),
         ("b", lang.tui_key_best(), false),
         ("r", lang.tui_key_refresh(), false),
         ("a", lang.tui_key_add(), false),
         ("d", lang.tui_key_del(), false),
         ("s", lang.tui_key_sort(), false),
         ("Tab", lang.tui_key_tab(), false),
+        ("↑↓", lang.tui_key_move(), false),
     ];
 
     let mut left_spans = vec![Span::raw(" ")];
@@ -1598,6 +1602,13 @@ mod tests {
 
             let tiny = render_to_string(&mut app, 56, 16);
             assert!(tiny.contains("work-main"), "tiny should still render table:\n{tiny}");
+
+            for screen in [&wide, &compact] {
+                let footer = screen.lines().last().unwrap();
+                assert!(footer.contains(&format!(" l  {}", lang.tui_key_language())));
+                assert!(footer.contains(&format!(" u  {}", lang.tui_key_update())));
+                assert!(footer.contains(&format!(" c  {}", lang.tui_key_clear())));
+            }
         }
     }
 

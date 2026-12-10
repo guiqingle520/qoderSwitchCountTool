@@ -460,6 +460,34 @@ impl Language {
         }
     }
 
+    pub fn tui_key_language(self) -> &'static str {
+        match self {
+            Language::Zh => "语言",
+            Language::En => "Lang",
+        }
+    }
+
+    pub fn tui_key_update(self) -> &'static str {
+        match self {
+            Language::Zh => "更新",
+            Language::En => "Update",
+        }
+    }
+
+    pub fn tui_key_clear(self) -> &'static str {
+        match self {
+            Language::Zh => "清除 PAT",
+            Language::En => "Clear PAT",
+        }
+    }
+
+    pub fn tui_key_move(self) -> &'static str {
+        match self {
+            Language::Zh => "选账号",
+            Language::En => "Select",
+        }
+    }
+
     pub fn tui_key_help(self) -> &'static str {
         match self {
             Language::Zh => "帮助",
@@ -650,8 +678,15 @@ impl Language {
 
     pub fn modal_help_nav_tabs(self) -> &'static str {
         match self {
-            Language::Zh => "切换国际/国内页签",
-            Language::En => "Switch region tab",
+            Language::Zh => "切换区域（也可用 Shift+Tab）",
+            Language::En => "Switch region (also Shift+Tab)",
+        }
+    }
+
+    pub fn modal_help_quit(self) -> &'static str {
+        match self {
+            Language::Zh => "退出主界面",
+            Language::En => "Quit dashboard",
         }
     }
 
