@@ -213,6 +213,104 @@ fn broadcast_env_change() {
     }
 }
 
+#[cfg(windows)]
+fn expand_windows_path(value: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+
+    let source: Vec<u16> = value.encode_wide().chain(std::iter::once(0)).collect();
+    let mut expanded = vec![0; source.len()];
+    loop {
+        let count = unsafe {
+            ExpandEnvironmentStringsW(source.as_ptr(), expanded.as_mut_ptr(), expanded.len() as u32)
+        } as usize;
+        if count == 0 {
+            return Err(std::io::Error::last_os_error()).context("Could not expand Windows PATH");
+        }
+        if count <= expanded.len() {
+            return Ok(std::ffi::OsString::from_wide(&expanded[..count - 1]));
+        }
+        expanded.resize(count, 0);
+    }
+}
+
+#[cfg(windows)]
+fn append_windows_path(
+    existing: &std::ffi::OsStr,
+    expanded: &std::ffi::OsStr,
+    directory: &Path,
+) -> Result<Option<std::ffi::OsString>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let normalize = |path: &Path| {
+        crate::models::clean_path_display(path)
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    let target = normalize(directory);
+    if std::env::split_paths(expanded)
+        .any(|entry| entry.is_absolute() && normalize(&entry) == target)
+    {
+        return Ok(None);
+    }
+
+    let entry = std::env::join_paths([directory]).context("Could not represent qsw in PATH")?;
+    let mut updated = existing.to_os_string();
+    if !existing.is_empty() && existing.encode_wide().last() != Some(u16::from(b';')) {
+        updated.push(";");
+    }
+    updated.push(entry);
+    if updated.encode_wide().count() >= 32_767 {
+        anyhow::bail!("Windows user PATH is too long");
+    }
+    Ok(Some(updated))
+}
+
+/// Append the running qsw.exe directory to the Windows user PATH.
+#[cfg(windows)]
+pub fn register_qsw_user_path() -> Result<bool> {
+    use std::ffi::OsString;
+    use std::io::ErrorKind;
+    use winreg::enums::{HKEY_CURRENT_USER, REG_EXPAND_SZ, REG_SZ};
+    use winreg::types::{FromRegValue, ToRegValue};
+    use winreg::RegKey;
+
+    let exe = std::env::current_exe().context("Could not locate qsw.exe")?;
+    if !exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("qsw.exe")) {
+        return Ok(false);
+    }
+    let directory = exe.parent().context("Could not locate the qsw directory")?;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (env_key, _) = hkcu.create_subkey("Environment").context("Could not open user environment")?;
+    let (existing, kind) = match env_key.get_raw_value("Path") {
+        Ok(value) if matches!(value.vtype, REG_SZ | REG_EXPAND_SZ) => {
+            (OsString::from_reg_value(&value)?, value.vtype)
+        }
+        Ok(_) => anyhow::bail!("Windows user PATH is not a string"),
+        Err(error) if error.kind() == ErrorKind::NotFound => (OsString::new(), REG_SZ),
+        Err(error) => return Err(error).context("Could not read Windows user PATH"),
+    };
+    let expanded = if kind == REG_EXPAND_SZ {
+        expand_windows_path(&existing)?
+    } else {
+        existing.clone()
+    };
+    let Some(updated) = append_windows_path(&existing, &expanded, directory)? else {
+        return Ok(false);
+    };
+    if kind == REG_EXPAND_SZ && expand_windows_path(directory.as_os_str())? != directory.as_os_str() {
+        anyhow::bail!("The qsw directory would expand to a different path");
+    }
+    let mut raw = updated.to_reg_value();
+    raw.vtype = kind;
+    env_key
+        .set_raw_value("Path", &raw)
+        .context("Could not write Windows user PATH")?;
+    broadcast_env_change();
+    Ok(true)
+}
+
 /// 生成用于在当前 Shell 会话中设置或清除指定 PAT 环境变量的命令片段。
 pub fn format_env_snippet_for_key(env_key: &str, token: Option<&str>, shell: ShellKind) -> String {
     match (shell, token) {
@@ -484,6 +582,23 @@ pub fn install_bash_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn user_path_registration_keeps_existing_entries_and_avoids_duplicates() {
+        use std::ffi::OsStr;
+
+        let stored = OsStr::new(r"%USERPROFILE%\bin;D:\Tools;");
+        let expanded = OsStr::new(r"C:\Users\Example\bin;D:\Tools;");
+        let duplicate = append_windows_path(stored, expanded, Path::new("c:/users/example/bin/"))
+            .unwrap();
+        assert!(duplicate.is_none());
+
+        let dir = Path::new(r"C:\My;Apps\qsw");
+        let updated = append_windows_path(stored, expanded, dir).unwrap().unwrap();
+        assert_eq!(updated, r#"%USERPROFILE%\bin;D:\Tools;"C:\My;Apps\qsw""#);
+        assert!(append_windows_path(&updated, &updated, dir).unwrap().is_none());
+    }
 
     #[test]
     fn env_snippet_formatting_follows_shell_rules() {

@@ -1,6 +1,6 @@
 [package]
 name = "qoder-switch"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "View Qoder CLI account credits and switch Personal Access Tokens across Global and CN regions"
 
@@ -35,6 +35,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
+    "Win32_System_Environment",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_UI_WindowsAndMessaging",

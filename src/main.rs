@@ -207,13 +207,14 @@ async fn run() -> Result<()> {
             name,
             best,
             browser,
+            user,
             region,
             dir,
             pick,
             args,
         } => {
             handle_run(
-                &mut cfg, &client, name, best, browser, region, dir, pick, args, lang,
+                &mut cfg, &client, name, best, browser, user, region, dir, pick, args, lang,
             )
             .await?;
         }
@@ -694,12 +695,22 @@ async fn handle_run(
     name: Option<String>,
     best: bool,
     browser: bool,
+    user: bool,
     region: Region,
     dir: Option<PathBuf>,
     pick: bool,
     args: Vec<String>,
     lang: Language,
 ) -> Result<()> {
+    if user {
+        if !cfg!(windows) {
+            bail!(lang.cli_err_run_user_windows());
+        }
+        if region == Region::Auto {
+            bail!(lang.cli_err_run_user_needs_region());
+        }
+    }
+
     let working_dir = if pick {
         let initial = default_launch_dir(&cfg.settings);
         let Some(picked) = pick_directory_native(Some(&initial), lang.picker_prompt())? else {
@@ -717,7 +728,14 @@ async fn handle_run(
     // 若在此处提前写入，任何后续失败（无账号、无健康账号、账号不存在、区域探测失败）都会把一个
     // 从未真正启动过 CLI 的目录污染进 `recent_dirs` 历史。
 
-    let (cli_bin, eff_region, key_opt) = if browser {
+    let (cli_bin, eff_region, key_opt) = if user {
+        let user_tokens = read_user_persistent_tokens()?;
+        (
+            resolve_cli_bin(&cfg.settings, region),
+            region,
+            user_tokens.for_region(region).map(str::to_owned),
+        )
+    } else if browser {
         // `--browser` 模式下清除对应区域 PAT 以使用本地浏览器登录态（`--region cn` 走 `~/.qoder-cn`）
         let cli_bin = resolve_cli_bin(&cfg.settings, region);
         if let Some(ref wd) = working_dir {

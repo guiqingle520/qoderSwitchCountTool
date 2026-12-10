@@ -1116,6 +1116,22 @@ impl Language {
         }
     }
 
+    #[cfg(windows)]
+    pub fn toast_path_registered(self) -> &'static str {
+        match self {
+            Language::Zh => "qsw 已加入用户 PATH，新开终端即可运行。",
+            Language::En => "qsw is on your user PATH. Open a new terminal to run it.",
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn toast_path_registration_failed(self, error: &str) -> String {
+        match self {
+            Language::Zh => format!("无法把 qsw 加入用户 PATH（{error}）"),
+            Language::En => format!("Could not add qsw to your user PATH ({error})."),
+        }
+    }
+
     pub fn toast_switched(
         self,
         name: &str,
@@ -1648,11 +1664,25 @@ impl Language {
         }
     }
 
-    /// `qsw run` 未指定账号、`--best` 与 `--browser` 的错误。
+    /// `qsw run` 未指定启动方式的错误。
     pub fn cli_err_run_needs_target(self) -> &'static str {
         match self {
-            Language::Zh => "请指定账号别名、`--best` 或 `--browser`。",
-            Language::En => "Specify an account name, `--best`, or `--browser`.",
+            Language::Zh => "请指定账号别名、`--best`、`--browser` 或 `--user`。",
+            Language::En => "Specify an account name, `--best`, `--browser`, or `--user`.",
+        }
+    }
+
+    pub fn cli_err_run_user_needs_region(self) -> &'static str {
+        match self {
+            Language::Zh => "`--user` 需要显式指定 `--region global` 或 `--region cn`。",
+            Language::En => "`--user` requires `--region global` or `--region cn`.",
+        }
+    }
+
+    pub fn cli_err_run_user_windows(self) -> &'static str {
+        match self {
+            Language::Zh => "`qsw run --user` 仅支持 Windows。",
+            Language::En => "`qsw run --user` is only available on Windows.",
         }
     }
 

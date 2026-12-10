@@ -175,6 +175,18 @@ async fn run_tui_loop(
 ) -> Result<TuiExitAction> {
     let mut guard = TerminalGuard::enter()?;
     let (tx, mut messages) = mpsc::unbounded_channel();
+    #[cfg(windows)]
+    {
+        let tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = match crate::env_switch::register_qsw_user_path() {
+                Ok(false) => return,
+                Ok(true) => Ok(()),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = tx.send(TuiMessage::PathRegistered(result));
+        });
+    }
     let mut app = TuiApp::new(config, lang, client, tx);
     let mut trace = frame_trace::FrameTrace::from_env();
     let (input_tx, mut input) = mpsc::unbounded_channel();
@@ -285,6 +297,14 @@ async fn run_frames(
                     save_failure = Some((revision, error));
                 }
                 TuiMessage::UserTokensLoaded(tokens) => dirty |= app.apply_user_tokens(tokens),
+                #[cfg(windows)]
+                TuiMessage::PathRegistered(result) => {
+                    match result {
+                        Ok(()) => app.set_toast(app.lang.toast_path_registered(), false),
+                        Err(error) => app.set_toast(app.lang.toast_path_registration_failed(&error), true),
+                    }
+                    dirty = true;
+                }
                 TuiMessage::ImportFilePicked { request_id, result } => {
                     dirty |= app.apply_import_file_pick(request_id, result);
                 }

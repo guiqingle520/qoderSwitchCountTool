@@ -47,7 +47,7 @@ Download the prebuilt archive for your platform from the [Releases page](https:/
 | macOS Apple Silicon (`arm64`) | `qsw-macos-arm64.tar.gz` |
 | Checksums | `SHA256SUMS.txt` |
 
-Extract the binary into a directory on your `PATH`, or run `./qsw.exe` (Windows) / `./qsw` (macOS) directly.
+On Windows, put `qsw.exe` where you plan to keep it and open the dashboard once. It adds its folder to your user `PATH`, so new terminals can run `qsw` directly. On macOS, put the binary in a directory already on your `PATH`, or run `./qsw` from the extracted folder.
 
 ### Build from Source
 
@@ -96,7 +96,7 @@ Global option: `--lang <zh|en>` (overrides UI language for the current invocatio
 | `qsw use [NAME]` | `switch` | `--best`, `--region <all\|global\|cn>` | Set Windows User `QODER_PERSONAL_ACCESS_TOKEN`; with `--best`, pick within the `--region` scope |
 | `qsw auto` | — | `--region <all\|global\|cn>` | Shortcut for `qsw use --best` (`--region` restricts the picking scope) |
 | `qsw clear` | `logout` | `--region <all\|global\|cn>` | Clear User PAT (default `all` clears both Global/CN) and revert to `~/.qoder` / `~/.qoder-cn` browser auth |
-| `qsw run [NAME]` | — | `--best`, `--browser`, `--region <auto\|global\|cn>`, `-d/--dir <DIR>`, `--pick`, `-- <ARGS>...` | Run `qodercli` (Global) or `qoderclicn` (CN) once in the chosen directory without altering global env |
+| `qsw run [NAME]` | — | `--best`, `--browser`, `--user`, `--region <auto\|global\|cn>`, `-d/--dir <DIR>`, `--pick`, `-- <ARGS>...` | Launch `qodercli` or `qoderclicn` with credentials scoped to that launch |
 | `qsw env [NAME]` | — | `--clear`, `--region <all\|global\|cn>`, `--shell <powershell\|cmd\|bash>` | Print shell snippet to set/unset the region-matched PAT in current shell |
 | `qsw init <SHELL>` | — | `--install`, `--profile-path <PATH>` | Print shell wrapper or install into PowerShell `$PROFILE` |
 | `qsw status` | `current` | `--verify-cli`, `--json` | Show active auth source and env sync status |
@@ -130,6 +130,19 @@ Download the [UTF-8 import template](https://raw.githubusercontent.com/guiqingle
 - JSON array: array of raw key strings or objects with `name`, `key`/`token`/`personal_token`, `region`, and `note`
 
 ## Shell Integration
+
+### Qoder CLI in Orca on Windows
+
+In Orca, open **Settings → Agents** and expand each agent separately. Enter the absolute path to the updated `qsw.exe` in **Command** and the corresponding argument list in **Arguments**.
+
+| Orca agent | Command (example path) | Arguments |
+| --- | --- | --- |
+| Qoder CLI | `C:\Tools\qsw\qsw.exe` | `run --user --region global --` |
+| Qoder CLI China | `C:\Tools\qsw\qsw.exe` | `run --user --region cn --` |
+
+Qoder CLI receives the arguments after `--`. For example, to enable YOLO mode, append ` --yolo` to the corresponding **Arguments** field.
+
+Launch the agent in **CLI** mode. On every launch, `qsw` reads the selected region's current PAT from the Windows User environment. After switching accounts in the TUI or with `qsw use`, start a new session to use the updated PAT. If the region has no PAT set, Qoder CLI uses its local browser login. The Orca configuration only needs the launch command.
 
 ### Windows PowerShell
 

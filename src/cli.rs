@@ -173,9 +173,9 @@ pub enum Commands {
         region: RegionScope,
     },
 
-    /// Launch qodercli using a specific account without altering global env
+    /// Launch Qoder CLI without altering global env
     Run {
-        /// Account alias name (omit when using --best or --browser)
+        /// Account alias name (omit when using --best, --browser, or --user)
         name: Option<String>,
 
         /// Automatically pick the account with the highest remaining credits
@@ -186,7 +186,11 @@ pub enum Commands {
         #[arg(long)]
         browser: bool,
 
-        /// Target region when using --browser or filtering --best
+        /// Use the current Windows User PAT for one region, or local browser login if it is unset
+        #[arg(long, conflicts_with_all = ["name", "best", "browser"])]
+        user: bool,
+
+        /// Target region when using --user, --browser, or filtering --best
         #[arg(long, value_enum, default_value_t = Region::Auto)]
         region: Region,
 
