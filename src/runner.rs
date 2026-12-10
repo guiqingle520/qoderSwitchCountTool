@@ -448,20 +448,51 @@ pub fn list_windows_drives() -> Result<Vec<PathBuf>> {
     Ok(drives_from_mask(mask))
 }
 
-/// 调起系统原生文件夹选择对话框并返回选中路径（用户取消时返回 `Ok(None)`）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativePicker {
+    Folder,
+    ImportFile,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub fn pick_directory_native(initial_dir: Option<&Path>, prompt: &str) -> Result<Option<PathBuf>> {
+    pick_native(initial_dir, prompt, NativePicker::Folder)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn pick_import_file_native(initial_dir: Option<&Path>, prompt: &str) -> Result<Option<PathBuf>> {
+    pick_native(initial_dir, prompt, NativePicker::ImportFile)
+}
+
+/// 调起 Windows 文件或目录选择窗口。取消选择时返回 `Ok(None)`。
+#[cfg(windows)]
+fn pick_native(
+    initial_dir: Option<&Path>,
+    prompt: &str,
+    picker: NativePicker,
+) -> Result<Option<PathBuf>> {
     // 通过环境变量传参，避免路径或提示文本中的特殊字符引发 PowerShell 脚本注入或引号解析错误；
     // 构造离屏置顶宿主窗体使弹窗始终浮在终端窗口前方
     let script = r#"
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = $env:QSW_PICK_PROMPT
-$dlg.ShowNewFolderButton = $true
-if (-not [string]::IsNullOrWhiteSpace($env:QSW_PICK_INITIAL_DIR) -and (Test-Path -LiteralPath $env:QSW_PICK_INITIAL_DIR)) {
-    $dlg.SelectedPath = $env:QSW_PICK_INITIAL_DIR
+$initialDir = $env:QSW_PICK_INITIAL_DIR
+$pickFile = $env:QSW_PICK_FILE -eq '1'
+if ($pickFile) {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = $env:QSW_PICK_PROMPT
+    $dlg.Filter = 'Import files (*.txt;*.csv;*.json)|*.txt;*.csv;*.json|All files (*.*)|*.*'
+    $dlg.CheckFileExists = $true
+    $dlg.Multiselect = $false
+    if ($initialDir) { $dlg.InitialDirectory = $initialDir }
+} else {
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = $env:QSW_PICK_PROMPT
+    $dlg.ShowNewFolderButton = $true
+    if ($initialDir) { $dlg.SelectedPath = $initialDir }
 }
 $owner = New-Object System.Windows.Forms.Form
 $owner.TopMost = $true
@@ -469,16 +500,27 @@ $owner.StartPosition = 'Manual'
 $owner.Location = New-Object System.Drawing.Point(-32000, -32000)
 $owner.Size = New-Object System.Drawing.Size(1, 1)
 $owner.ShowInTaskbar = $false
-$res = $dlg.ShowDialog($owner)
-$owner.Dispose()
-if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
-    [Console]::Out.Write($dlg.SelectedPath)
+try {
+    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+        if ($pickFile) {
+            [Console]::Out.Write($dlg.FileName)
+        } else {
+            [Console]::Out.Write($dlg.SelectedPath)
+        }
+    }
+} finally {
+    $dlg.Dispose()
+    $owner.Dispose()
 }
 "#;
 
     let mut cmd = Command::new("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script]);
     cmd.env("QSW_PICK_PROMPT", prompt);
+    cmd.env(
+        "QSW_PICK_FILE",
+        if picker == NativePicker::ImportFile { "1" } else { "0" },
+    );
     if let Some(init) = initial_dir.filter(|p| p.is_dir()) {
         cmd.env("QSW_PICK_INITIAL_DIR", clean_path_display(init));
     } else {
@@ -487,23 +529,31 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
 
     let output = cmd
         .output()
-        .context("Failed to launch Windows folder picker via powershell.exe")?;
+        .context("Failed to launch Windows picker via powershell.exe")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("Windows folder picker failed: {stderr}");
+        bail!("Windows picker failed: {stderr}");
     }
 
-    let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if selected.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(PathBuf::from(selected)))
-    }
+    let selected = String::from_utf8_lossy(&output.stdout);
+    let selected = match picker {
+        NativePicker::Folder => selected.trim(),
+        NativePicker::ImportFile => selected.as_ref(),
+    };
+    Ok((!selected.is_empty()).then(|| PathBuf::from(selected)))
 }
 
-/// 调起 macOS 系统原生文件夹选择对话框并返回 POSIX 路径（用户取消时返回 `Ok(None)`）。
+/// 调起 macOS 文件或目录选择窗口并返回 POSIX 路径。
 #[cfg(target_os = "macos")]
-pub fn pick_directory_native(initial_dir: Option<&Path>, prompt: &str) -> Result<Option<PathBuf>> {
+fn pick_native(
+    initial_dir: Option<&Path>,
+    prompt: &str,
+    picker: NativePicker,
+) -> Result<Option<PathBuf>> {
+    let item = match picker {
+        NativePicker::Folder => "folder",
+        NativePicker::ImportFile => "file",
+    };
     let mut cmd = Command::new("osascript");
     cmd.args([
         "-e",
@@ -515,11 +565,11 @@ pub fn pick_directory_native(initial_dir: Option<&Path>, prompt: &str) -> Result
         "-e",
         "set initAlias to POSIX file (item 2 of argv)",
         "-e",
-        "return POSIX path of (choose folder with prompt promptText default location initAlias)",
+        &format!("return POSIX path of (choose {item} with prompt promptText default location initAlias)"),
         "-e",
         "else",
         "-e",
-        "return POSIX path of (choose folder with prompt promptText)",
+        &format!("return POSIX path of (choose {item} with prompt promptText)"),
         "-e",
         "end if",
         "-e",
@@ -533,32 +583,37 @@ pub fn pick_directory_native(initial_dir: Option<&Path>, prompt: &str) -> Result
 
     let output = cmd
         .output()
-        .context("Failed to launch macOS folder picker via osascript")?;
+        .context("Failed to launch macOS picker via osascript")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         // macOS AppleScript 用户取消错误码为 -128
         if stderr.contains("(-128)") || stderr.contains("User canceled") {
             return Ok(None);
         }
-        bail!("macOS folder picker failed: {stderr}");
+        bail!("macOS picker failed: {stderr}");
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let trimmed = if raw.len() > 1 {
-        raw.trim_end_matches('/')
-    } else {
-        raw.as_str()
+    let selected = String::from_utf8_lossy(&output.stdout);
+    let selected = match picker {
+        NativePicker::Folder => selected.trim(),
+        NativePicker::ImportFile => selected.strip_suffix('\n').unwrap_or(&selected),
     };
-    Ok(Some(PathBuf::from(trimmed)))
+    let selected = match picker {
+        NativePicker::Folder if selected.len() > 1 => selected.trim_end_matches('/'),
+        _ => selected,
+    };
+    Ok((!selected.is_empty()).then(|| PathBuf::from(selected)))
 }
 
 /// 非 Windows / macOS 平台暂不支持原生文件夹选择器，提示改用路径输入或内置目录浏览器。
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn pick_directory_native(_initial_dir: Option<&Path>, _prompt: &str) -> Result<Option<PathBuf>> {
     bail!("Native folder picker is only supported on Windows and macOS; please enter the path or use the built-in browser.")
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn pick_import_file_native(_initial_dir: Option<&Path>, _prompt: &str) -> Result<Option<PathBuf>> {
+    bail!("Native file selection is only supported on Windows and macOS; please enter the path.")
 }
 
 #[cfg(test)]

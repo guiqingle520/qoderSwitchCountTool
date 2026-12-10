@@ -22,7 +22,7 @@ use clap::Parser;
 use owo_colors::OwoColorize;
 use serde_json::json;
 
-use crate::api::{AccountFetchResult, QoderClient};
+use crate::api::QoderClient;
 use crate::cli::{Cli, Commands};
 use crate::env_switch::{
     clear_user_persistent_token_for, format_env_snippet_for, format_env_sync_snippets,
@@ -45,6 +45,7 @@ use crate::runner::{
 use crate::store::{
     add_account, config_path, find_account, find_account_mut, find_by_key, load_config, mask_key,
     next_default_name, parse_import_content, remove_account, rename_account, save_config,
+    stage_import_accounts,
 };
 use crate::tui::{run_tui, TuiExitAction};
 use crate::updater::{
@@ -124,9 +125,9 @@ async fn run() -> Result<()> {
                         std::process::exit(code);
                     }
                 }
-                // 若用户在 TUI 中按 `u` 确认升级，退出面板后在标准终端中展示更新进度并替换自身
-                TuiExitAction::Update => {
-                    handle_update(&cfg, false, None, false, lang).await?;
+                // 退出面板后，下载并安装用户确认的版本。
+                TuiExitAction::Update { tag } => {
+                    handle_update(&cfg, false, Some(tag), false, lang).await?;
                 }
             }
         }
@@ -433,7 +434,7 @@ async fn handle_add(
 
     if !no_verify {
         let res = client.fetch_account(&record).await;
-        apply_fetch_to_record(&mut record, res)
+        res.apply_to_record(&mut record)
             .context(lang.cli_err_key_verification_failed())?;
     }
 
@@ -457,24 +458,6 @@ async fn handle_add(
     Ok(())
 }
 
-// 将单次拉取结果回填到账号记录（含探测区域、缓存额度、用户资料及检查时间）
-fn apply_fetch_to_record(record: &mut AccountRecord, res: AccountFetchResult) -> Result<()> {
-    if let Some(reg) = res.detected_region {
-        record.detected_region = Some(reg);
-    }
-    match res.outcome {
-        Ok((quota, profile)) => {
-            record.cached_quota = Some(quota);
-            if let Some(p) = profile {
-                record.cached_profile = Some(p);
-            }
-            record.last_checked_at = Some(Utc::now());
-            Ok(())
-        }
-        Err(err) => bail!("{err}"),
-    }
-}
-
 // 处理 `qsw import`：解析文件后先在临时配置中预校验去重，再按需并发验证导入
 #[allow(clippy::too_many_arguments)]
 async fn handle_import(
@@ -494,32 +477,9 @@ async fn handle_import(
         return Ok(());
     }
 
-    // 使用 `temp_cfg` 副本预演重名、重复密钥检查和 `acc-N` 自动编号，避免校验阶段污染主配置
-    let mut staged = Vec::with_capacity(entries.len());
-    let mut temp_cfg = cfg.clone();
-
-    for entry in entries {
-        let name = entry
-            .name
-            .unwrap_or_else(|| next_default_name(&temp_cfg));
-        let rec = AccountRecord {
-            name: name.clone(),
-            key: entry.key,
-            region: entry.region.unwrap_or(default_region),
-            detected_region: None,
-            base_url: None,
-            note: entry.note,
-            added_at: Utc::now(),
-            cached_profile: None,
-            cached_quota: None,
-            last_checked_at: None,
-        };
-        if let Err(e) = add_account(&mut temp_cfg, rec.clone(), force) {
-            eprintln!("{}", lang.cli_import_skip_entry(&rec.name, &e.to_string()));
-            continue;
-        }
-        staged.push(rec);
-    }
+    let staged = stage_import_accounts(cfg, entries, default_region, force, |name, err| {
+        eprintln!("{}", lang.cli_import_skip_entry(name, &err.to_string()));
+    });
 
     if staged.is_empty() {
         bail!(lang.cli_import_nothing_valid());
@@ -536,7 +496,7 @@ async fn handle_import(
     } else {
         let results = client.fetch_all_accounts(&staged).await;
         for (mut rec, res) in staged.into_iter().zip(results) {
-            match apply_fetch_to_record(&mut rec, res) {
+            match res.apply_to_record(&mut rec) {
                 Ok(()) => {
                     let rem = rec
                         .cached_quota

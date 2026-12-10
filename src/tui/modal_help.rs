@@ -62,6 +62,7 @@ pub(super) fn render_help_modal(f: &mut Frame, area: Rect, app: &TuiApp) {
         Line::from(""),
         Line::from(Span::styled(lang.modal_help_sec_acct(), sec_style)),
         shortcut_row("a", lang.modal_help_acct_add(), 14, theme),
+        shortcut_row("i", lang.modal_help_acct_import(), 14, theme),
         shortcut_row("d / Del", lang.modal_help_acct_del(), 14, theme),
         shortcut_row("r", lang.modal_help_acct_refresh(), 14, theme),
         Line::from(""),

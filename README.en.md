@@ -120,6 +120,8 @@ qsw auto --region global
 qsw use --best --region cn
 ```
 
+Download the [UTF-8 import template](https://raw.githubusercontent.com/guiqingle520/qoderSwitchCountTool/main/assets/qsw-import-template.txt), or press `Ctrl+S` in the TUI import dialog to save a copy to the current folder.
+
 `qsw import` supports the following formats (text files ignore `#` and `//` comment lines):
 
 - Key per line: `pt-xxxx`
@@ -181,10 +183,11 @@ eval "$(qsw env --clear --shell bash)"
 | `b` | Switch to healthy account with highest remaining credits in the active tab |
 | `r` | Refresh all accounts concurrently |
 | `a` | Add account (defaults to active tab's region; `Tab` next field, `←`/`→`/`Space` cycle region, `Ctrl+R` toggle key visibility, `Enter` save) |
+| `i` | Batch import accounts from a UTF-8 text, CSV, or JSON file. Press `Ctrl+O` to choose a file on Windows or macOS, or type or paste the path with `Ctrl+V`. Press `Enter` to verify and import. Entries without a region use the active tab. Duplicate entries are skipped |
 | `d` / `Delete` | Remove selected account (with confirmation and active-account env warning) |
 | `s` | Cycle sort order (Remaining / Name / Usage % / Region) |
 | `c` | Clear User PAT for the active tab (`QODER_PERSONAL_ACCESS_TOKEN` or `QODERCN_PERSONAL_ACCESS_TOKEN`) |
-| `u` | Check for updates or self-update immediately |
+| `u` | Check for updates or reopen the update confirmation |
 | `l` | Toggle Simplified Chinese / English UI and save |
 | `?` | Open full keyboard shortcuts and status legend overlay |
 | `q` / `Esc` / `Ctrl+C` | Quit TUI |
@@ -203,6 +206,8 @@ qsw update --version v0.2.0 --force
 ```
 
 `qsw ls` (non-`--json` mode) and the TUI perform background update checks automatically (throttled to every 12 hours, degrading silently if offline).
+
+When the TUI finds an update, it shows the current and available versions. Press `y` to install, or `n` / `Esc` to defer. Press `u` to reopen the confirmation.
 
 ## Configuration & Environment Variables
 

@@ -30,6 +30,21 @@ pub struct AccountFetchResult {
     pub outcome: std::result::Result<(QuotaUsage, Option<AccountProfile>), String>,
 }
 
+impl AccountFetchResult {
+    pub fn apply_to_record(self, record: &mut AccountRecord) -> Result<()> {
+        if let Some(region) = self.detected_region {
+            record.detected_region = Some(region);
+        }
+        let (quota, profile) = self.outcome.map_err(anyhow::Error::msg)?;
+        record.cached_quota = Some(quota);
+        if let Some(profile) = profile {
+            record.cached_profile = Some(profile);
+        }
+        record.last_checked_at = Some(Utc::now());
+        Ok(())
+    }
+}
+
 /// 供 `qsw doctor --raw` 使用的脱敏原始接口诊断结构。
 #[derive(Debug, Clone)]
 pub struct RawEndpointDiagnostics {
@@ -195,9 +210,17 @@ impl QoderClient {
     /// 避免账号较多时一次性打满连接导致服务端限流或本机端口耗尽。
     pub async fn fetch_all_accounts(&self, accounts: &[AccountRecord]) -> Vec<AccountFetchResult> {
         let limiter = Semaphore::new(MAX_CONCURRENT_ACCOUNT_FETCHES);
+        self.fetch_all_accounts_limited(accounts, &limiter).await
+    }
+
+    pub async fn fetch_all_accounts_limited(
+        &self,
+        accounts: &[AccountRecord],
+        limiter: &Semaphore,
+    ) -> Vec<AccountFetchResult> {
         let futs = accounts
             .iter()
-            .map(|acc| self.fetch_account_limited(acc, &limiter));
+            .map(|acc| self.fetch_account_limited(acc, limiter));
         join_all(futs).await
     }
 

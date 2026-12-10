@@ -6,6 +6,7 @@
 //! 模块划分：
 //! - [`state`]：应用运行时状态容器、区域页签与消息定义；
 //! - [`modal_add`]：新增账号弹窗的状态、按键与粘贴处理及渲染；
+//! - [`modal_import`]：批量导入账号弹窗和后台文件验证；
 //! - [`modal_run_dir`]：启动工作目录弹窗的状态、按键与粘贴处理及渲染；
 //! - [`render`]：主界面五段式布局与各面板渲染；
 //! - [`paste`]：粘贴文本清洗与系统剪贴板读取。
@@ -13,6 +14,7 @@
 mod frame_trace;
 mod modal_add;
 mod modal_help;
+mod modal_import;
 mod modal_run_dir;
 mod paste;
 mod render;
@@ -55,7 +57,9 @@ pub enum TuiExitAction {
         account: Box<AccountRecord>,
         working_dir: PathBuf,
     },
-    Update,
+    Update {
+        tag: String,
+    },
 }
 
 // RAII 终端守卫：进入原始模式、备用屏幕与 bracketed paste 模式，并在 Drop 时全部还原
@@ -281,6 +285,12 @@ async fn run_frames(
                     save_failure = Some((revision, error));
                 }
                 TuiMessage::UserTokensLoaded(tokens) => dirty |= app.apply_user_tokens(tokens),
+                TuiMessage::ImportFilePicked { request_id, result } => {
+                    dirty |= app.apply_import_file_pick(request_id, result);
+                }
+                TuiMessage::ImportVerified { request_id, result } => {
+                    dirty |= app.apply_import(request_id, result);
+                }
                 TuiMessage::DirLoaded {
                     request_id,
                     recent,
@@ -303,6 +313,7 @@ async fn run_frames(
         if let Some(action) = exit {
             return Ok(action);
         }
+        dirty |= app.show_pending_update_prompt();
 
         if app.in_flight == 0 && app.toast.is_none() {
             spinner_at = None;
@@ -338,8 +349,11 @@ async fn run_frames(
 fn dispatch_paste(app: &mut TuiApp, text: &str) -> bool {
     match app.modal {
         Modal::Add(_) => app.handle_add_modal_paste(text),
+        Modal::Import(_) => app.handle_import_paste(text),
         Modal::RunDir(_) => app.handle_run_dir_modal_paste(text),
-        Modal::None | Modal::ConfirmDelete { .. } | Modal::Help => return false,
+        Modal::None | Modal::ConfirmDelete { .. } | Modal::ConfirmUpdate { .. } | Modal::Help => {
+            return false;
+        }
     }
     true
 }
@@ -427,7 +441,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                     key.code,
                     KeyCode::Char(c) if matches!(normalize_shortcut_char(c), 'j' | 'k')
                 ),
-                Modal::Add(_) | Modal::RunDir(_) => matches!(
+                Modal::Add(_) | Modal::Import(_) | Modal::RunDir(_) => matches!(
                     key.code,
                     KeyCode::Char(_)
                         | KeyCode::Backspace
@@ -436,7 +450,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                         | KeyCode::Left
                         | KeyCode::Right
                 ),
-                Modal::ConfirmDelete { .. } | Modal::Help => false,
+                Modal::ConfirmDelete { .. } | Modal::ConfirmUpdate { .. } | Modal::Help => false,
             };
         if !safe {
             return None;
@@ -462,7 +476,20 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
 
     match app.modal {
         Modal::Add(_) => app.handle_add_modal_key(key),
+        Modal::Import(_) => app.handle_import_key(key),
         Modal::ConfirmDelete { .. } => app.handle_delete_modal_key(key),
+        Modal::ConfirmUpdate { ref tag } => match key.code {
+            KeyCode::Char(c) if !has_ctrl_or_alt && normalize_shortcut_char(c) == 'y' => {
+                return Some(TuiExitAction::Update { tag: tag.clone() });
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt && normalize_shortcut_char(c) == 'n' => {
+                app.close_active_modal();
+            }
+            KeyCode::Esc => {
+                app.close_active_modal();
+            }
+            _ => {}
+        },
         Modal::RunDir(_) => app.handle_run_dir_modal_key(key),
         Modal::Help => app.handle_help_modal_key(key),
         Modal::None => match key.code {
@@ -505,12 +532,12 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                 's' => app.cycle_sort(),
                 'c' => app.clear_current_region(),
                 'u' => {
-                    if app.available_update.is_some() {
-                        return Some(TuiExitAction::Update);
+                    if !app.open_update_prompt() {
+                        app.spawn_update_check(true);
                     }
-                    app.spawn_update_check(true);
                 }
                 'l' => app.toggle_language(),
+                'i' => app.modal = Modal::Import(modal_import::ImportModalState::default()),
                 'a' => {
                     app.modal = Modal::Add(modal_add::AddModalState::for_region(
                         app.active_tab.as_region(),
@@ -567,6 +594,44 @@ mod tests {
 
     pub(super) fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn file_import_skips_duplicates_and_ignores_a_cancelled_result() {
+        let (mut app, mut messages) = test_app(vec![account("existing", Region::Global)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bulk accounts.txt");
+        std::fs::write(&path, "Existing=another-key\nother=synthetic-existing\n").unwrap();
+        let submit = [
+            key(KeyCode::Char('i')),
+            Event::Paste(format!("\"{}\"\r\n", path.display())),
+            key(KeyCode::Enter),
+        ];
+        let mut dirty = false;
+        dispatch_input_batch(&mut app, &submit, false, &mut dirty);
+        let Some(TuiMessage::ImportVerified { request_id, result }) =
+            tokio::time::timeout(Duration::from_secs(2), messages.recv()).await.unwrap()
+        else {
+            panic!("expected a file import result");
+        };
+
+        dispatch_input_batch(&mut app, &[key(KeyCode::Esc)], false, &mut dirty);
+        dispatch_input_batch(&mut app, &submit, false, &mut dirty);
+        assert!(!app.apply_import(request_id, result));
+
+        let Some(TuiMessage::ImportVerified { request_id, result }) =
+            tokio::time::timeout(Duration::from_secs(2), messages.recv()).await.unwrap()
+        else {
+            panic!("expected a second file import result");
+        };
+        let batch = result.unwrap();
+        assert_eq!(batch.skipped, 2);
+        assert_eq!(batch.failed, 0);
+        assert!(batch.verified.is_empty());
+        assert!(app.apply_import(request_id, Ok(batch)));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.config.accounts.len(), 1);
+        assert_eq!(app.config.accounts[0].key, "synthetic-existing");
     }
 
     #[tokio::test]
@@ -779,17 +844,20 @@ mod tests {
         .is_none());
         assert!(matches!(app.modal, Modal::None));
 
-        // U triggers Update exit action when an update is available
+        // U opens the update prompt and Y confirms the displayed tag.
         app.available_update = Some(UpdateCheckCache {
             checked_at: chrono::Utc::now(),
             latest_tag: "v9.9.9".to_string(),
             latest_version: "9.9.9".to_string(),
             html_url: "https://example.com".to_string(),
         });
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('U'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::ConfirmUpdate { .. }));
         assert!(matches!(
-            dispatch_input_batch(&mut app, &[key(KeyCode::Char('U'))], true, &mut dirty),
-            Some(TuiExitAction::Update)
+            dispatch_input_batch(&mut app, &[key(KeyCode::Char('Y'))], true, &mut dirty),
+            Some(TuiExitAction::Update { tag }) if tag == "v9.9.9"
         ));
+        app.close_active_modal();
 
         // Q and Ctrl+Q (uppercase) quit when no modal is active
         assert!(matches!(
@@ -802,6 +870,40 @@ mod tests {
         ));
 
         app.saver.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_update_prompt_waits_for_active_modal_and_can_be_deferred() {
+        use crate::updater::UpdateCheckCache;
+
+        let (mut app, _) = test_app(vec![]);
+        let mut dirty = false;
+        let update = UpdateCheckCache {
+            checked_at: chrono::Utc::now(),
+            latest_tag: "v9.9.9".to_owned(),
+            latest_version: "9.9.9".to_owned(),
+            html_url: "https://example.com".to_owned(),
+        };
+        app.modal = Modal::Help;
+        assert!(app.apply_update_check(Ok(Some(update.clone())), false));
+        assert!(!app.show_pending_update_prompt());
+        assert!(matches!(app.modal, Modal::Help));
+
+        app.close_active_modal();
+        assert!(app.show_pending_update_prompt());
+        assert!(matches!(app.modal, Modal::ConfirmUpdate { .. }));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Enter)], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::ConfirmUpdate { .. }));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Esc)], true, &mut dirty).is_none());
+        assert!(app.available_update.is_some());
+        app.apply_update_check(Ok(Some(update)), false);
+        assert!(!app.show_pending_update_prompt());
+        assert!(matches!(app.modal, Modal::None));
+
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('u'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::ConfirmUpdate { .. }));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('n'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[tokio::test]
