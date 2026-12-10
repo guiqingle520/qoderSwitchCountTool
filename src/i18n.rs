@@ -439,6 +439,134 @@ impl Language {
         }
     }
 
+    pub fn tui_key_import(self) -> &'static str {
+        match self {
+            Language::Zh => "导入",
+            Language::En => "Import",
+        }
+    }
+
+    pub fn modal_import_title(self) -> &'static str {
+        match self {
+            Language::Zh => "批量导入账号",
+            Language::En => "Import Accounts",
+        }
+    }
+
+    pub fn modal_import_path(self) -> &'static str {
+        match self {
+            Language::Zh => "文件路径（UTF-8 文本 / CSV / JSON）",
+            Language::En => "File path (UTF-8 text / CSV / JSON)",
+        }
+    }
+
+    pub fn modal_import_default_region(self, region: Region) -> String {
+        let tag = self.modal_add_region_short(region);
+        match self {
+            Language::Zh => format!("未注明区域的账号使用当前页签（{tag}）"),
+            Language::En => format!("Entries without a region use the current tab ({tag})"),
+        }
+    }
+
+    pub fn modal_import_keys(self) -> &'static str {
+        match self {
+            Language::Zh => "Enter 导入 · Ctrl+V 粘贴路径 · Esc 取消",
+            Language::En => "Enter Import · Ctrl+V Paste path · Esc Cancel",
+        }
+    }
+
+    pub fn modal_import_tools(self) -> &'static str {
+        match (self, cfg!(any(windows, target_os = "macos"))) {
+            (Language::Zh, true) => "Ctrl+O 选择文件 · Ctrl+S 保存模板",
+            (Language::En, true) => "Ctrl+O Choose file · Ctrl+S Save template",
+            (Language::Zh, false) => "Ctrl+S 保存模板到当前目录",
+            (Language::En, false) => "Ctrl+S Save template to current folder",
+        }
+    }
+
+    pub fn modal_import_picker_prompt(self) -> &'static str {
+        match self {
+            Language::Zh => "选择要导入的账号文件",
+            Language::En => "Choose an account import file",
+        }
+    }
+
+    pub fn modal_import_picking(self) -> &'static str {
+        match self {
+            Language::Zh => "请在系统窗口中选择文件…",
+            Language::En => "Choose a file in the system dialog…",
+        }
+    }
+
+    pub fn modal_import_pick_error(self, error: &str) -> String {
+        match self {
+            Language::Zh => format!("无法选择文件，可手动粘贴路径（{error}）"),
+            Language::En => format!("Could not choose a file. Paste its path instead ({error})."),
+        }
+    }
+
+    pub fn modal_import_template_saved(self, path: &std::path::Path) -> String {
+        match self {
+            Language::Zh => format!("模板已保存到 {}", path.display()),
+            Language::En => format!("Template saved to {}", path.display()),
+        }
+    }
+
+    pub fn modal_import_template_error(self, filename: &str, error: &std::io::Error) -> String {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return match self {
+                Language::Zh => format!("当前目录已有 {filename}，可直接编辑使用。"),
+                Language::En => format!("{filename} already exists in the current folder."),
+            };
+        }
+        match self {
+            Language::Zh => format!("无法保存模板 {filename}（{error}）"),
+            Language::En => format!("Could not save {filename} ({error})"),
+        }
+    }
+
+    pub fn modal_import_text_examples(self) -> &'static str {
+        match self {
+            Language::Zh => "文本示例（每行一个账号，替换示例 PAT）",
+            Language::En => "Text examples (one account per line)",
+        }
+    }
+
+    pub fn modal_import_csv_fields(self) -> &'static str {
+        match self {
+            Language::Zh => "CSV 字段顺序为别名、PAT、区域、备注。",
+            Language::En => "CSV fields are name, PAT, region, and note.",
+        }
+    }
+
+    pub fn modal_import_regions(self) -> &'static str {
+        match self {
+            Language::Zh => "区域可填 global、cn 或 auto，备注可省略。",
+            Language::En => "Use global, cn, or auto. The note is optional.",
+        }
+    }
+
+    pub fn modal_import_busy(self) -> &'static str {
+        match self {
+            Language::Zh => "正在读取文件并验证账号…  Esc 取消",
+            Language::En => "Reading file and verifying accounts…  Esc Cancel",
+        }
+    }
+
+    pub fn modal_import_invalid(self) -> &'static str {
+        match self {
+            Language::Zh => "导入文件格式无效，请检查密钥和区域字段。",
+            Language::En => "Invalid import file. Check the key and region fields.",
+        }
+    }
+
+    pub fn modal_import_summary(self, imported: usize, skipped: usize, failed: usize) -> String {
+        match self {
+            Language::Zh => format!("导入 {imported} 个 · 重复跳过 {skipped} 个 · 验证失败 {failed} 个"),
+            Language::En => format!("Imported {imported} · Skipped {skipped} duplicates · {failed} failed verification"),
+        }
+    }
+
     pub fn tui_key_del(self) -> &'static str {
         match self {
             Language::Zh => "删除",
@@ -718,6 +846,13 @@ impl Language {
         }
     }
 
+    pub fn modal_help_acct_import(self) -> &'static str {
+        match self {
+            Language::Zh => "从文件批量导入账号",
+            Language::En => "Import accounts from a file",
+        }
+    }
+
     pub fn modal_help_acct_del(self) -> &'static str {
         match self {
             Language::Zh => "删除选中账号",
@@ -762,8 +897,8 @@ impl Language {
 
     pub fn modal_help_sw_update(self) -> &'static str {
         match self {
-            Language::Zh => "检查或执行在线更新",
-            Language::En => "Check / run update",
+            Language::Zh => "检查更新或打开更新提示",
+            Language::En => "Check for updates",
         }
     }
 
@@ -809,16 +944,16 @@ impl Language {
     pub fn tui_empty_tab_table(self, region: Region) -> &'static str {
         match (self, region) {
             (Language::Zh, Region::China) => {
-                "当前页签暂无 Qoder CN 账号 — 按 'a' 新增国内版账号，或按 Tab / ← 切至 Qoder 国际版。"
+                "当前页签暂无 Qoder CN 账号。按 a 新增，按 i 批量导入。"
             }
             (Language::Zh, _) => {
-                "当前页签暂无 Qoder 国际版账号 — 按 'a' 新增国际版账号，或按 Tab / → 切至 Qoder CN 国内版。"
+                "当前页签暂无 Qoder 国际版账号。按 a 新增，按 i 批量导入。"
             }
             (Language::En, Region::China) => {
-                "No Qoder CN accounts yet — press 'a' to add one, or Tab / ← to switch to Qoder Global."
+                "No Qoder CN accounts yet. Press a to add or i to import."
             }
             (Language::En, _) => {
-                "No Qoder Global accounts yet — press 'a' to add one, or Tab / → to switch to Qoder CN."
+                "No Qoder Global accounts yet. Press a to add or i to import."
             }
         }
     }
@@ -1110,14 +1245,43 @@ impl Language {
 
     pub fn toast_update_available(self, tag: &str) -> String {
         match self {
-            Language::Zh => format!(
-                "发现新版本 {tag}（当前 v{}），按 'u' 立即更新",
-                env!("CARGO_PKG_VERSION")
-            ),
-            Language::En => format!(
-                "Update {tag} available (current v{}) — press 'u' to update",
-                env!("CARGO_PKG_VERSION")
-            ),
+            Language::Zh => format!("发现新版本 {tag}，按 u 查看更新提示"),
+            Language::En => format!("Update {tag} available. Press u to review."),
+        }
+    }
+
+    pub fn modal_update_title(self) -> &'static str {
+        match self {
+            Language::Zh => "发现新版本",
+            Language::En => "Update Available",
+        }
+    }
+
+    pub fn modal_update_versions(self, current: &str, tag: &str) -> String {
+        match self {
+            Language::Zh => format!("当前 v{current} → 新版 {tag}"),
+            Language::En => format!("Current v{current} → Available {tag}"),
+        }
+    }
+
+    pub fn modal_update_prompt(self) -> &'static str {
+        match self {
+            Language::Zh => "确认后退出面板并安装该版本。",
+            Language::En => "Confirm to close the dashboard and install this version.",
+        }
+    }
+
+    pub fn modal_update_confirm(self) -> &'static str {
+        match self {
+            Language::Zh => "现在更新",
+            Language::En => "Update now",
+        }
+    }
+
+    pub fn modal_update_later(self) -> &'static str {
+        match self {
+            Language::Zh => "稍后",
+            Language::En => "Later",
         }
     }
 

@@ -120,6 +120,8 @@ qsw auto --region global
 qsw use --best --region cn
 ```
 
+可直接下载 [UTF-8 导入模板](https://raw.githubusercontent.com/guiqingle520/qoderSwitchCountTool/main/assets/qsw-import-template.txt)。在 TUI 导入窗口按 `Ctrl+S` 也可将模板保存到当前目录。
+
 `qsw import` 支持以下格式（文本格式自动忽略 `#`、`//` 注释行）：
 
 - 每行单个密钥：`pt-xxxx`
@@ -181,10 +183,11 @@ eval "$(qsw env --clear --shell bash)"
 | `b` | 自动切换至当前页签内剩余积分最多的健康账号 |
 | `r` | 并发刷新所有账号积分 |
 | `a` | 新增账号（默认选中当前页签区域；`Tab` 切字段，`←`/`→`/`空格` 切区域，`Ctrl+R` 切换密钥显隐，`Enter` 保存） |
+| `i` | 从 UTF-8 文本、CSV 或 JSON 批量导入账号。Windows 和 macOS 可按 `Ctrl+O` 选择文件，也可输入或用 `Ctrl+V` 粘贴路径。按 `Enter` 验证并导入。未注明区域的条目使用当前页签，重复条目会被跳过 |
 | `d` / `Delete` | 移除选中账号（需二次确认；删除生效账号时给出环境提醒） |
 | `s` | 循环切换排序方式（剩余积分 / 别名 / 使用率 / 区域） |
 | `c` | 清除当前页签对应区域的 User 级 PAT（`QODER_PERSONAL_ACCESS_TOKEN` 或 `QODERCN_PERSONAL_ACCESS_TOKEN`） |
-| `u` | 检测新版本或直接执行在线更新 |
+| `u` | 检查新版本，或重新打开更新确认窗口 |
 | `l` | 切换简体中文 / English 界面并保存 |
 | `?` | 打开全量快捷键与状态符号图例帮助浮层 |
 | `q` / `Esc` / `Ctrl+C` | 退出面板 |
@@ -203,6 +206,8 @@ qsw update --version v0.1.0 --force
 ```
 
 `qsw ls`（非 `--json` 模式）与 TUI 面板会在后台自动进行版本检测（12 小时缓存节流，网络异常静默降级）。
+
+TUI 检测到新版本会显示当前和可用版本。按 `y` 确认安装，或按 `n` / `Esc` 稍后再说。稍后可按 `u` 重新打开确认窗口。
 
 ## 配置与环境变量
 

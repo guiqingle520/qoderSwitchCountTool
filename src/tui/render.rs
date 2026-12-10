@@ -18,9 +18,11 @@ use crate::format::{format_credits, format_expiry};
 use crate::i18n::Language;
 use crate::models::{AccountSnapshot, FetchState, QuotaBucket, Region};
 use crate::store::mask_key;
+use crate::updater::CURRENT_VERSION;
 
 use super::modal_add::render_add_modal;
 use super::modal_help::render_help_modal;
+use super::modal_import::render_import_modal;
 use super::modal_run_dir::render_run_dir_modal;
 use super::state::{Modal, RegionTab, TuiApp};
 use super::theme::{centered_rect_clamped, Theme};
@@ -49,7 +51,9 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut TuiApp) {
     match &app.modal {
         Modal::None => {}
         Modal::Add(state) => render_add_modal(f, area, state, app.lang, app.theme),
+        Modal::Import(state) => render_import_modal(f, area, app, state),
         Modal::ConfirmDelete { name } => render_delete_modal(f, area, name, app),
+        Modal::ConfirmUpdate { tag } => render_update_modal(f, area, tag, app),
         Modal::RunDir(state) => render_run_dir_modal(f, area, state, app.lang, app.theme),
         Modal::Help => render_help_modal(f, area, app),
     }
@@ -1288,6 +1292,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
         ("l", lang.tui_key_language(), false),
         ("u", lang.tui_key_update(), false),
         ("c", lang.tui_key_clear(), false),
+        ("i", lang.tui_key_import(), false),
         ("b", lang.tui_key_best(), false),
         ("r", lang.tui_key_refresh(), false),
         ("a", lang.tui_key_add(), false),
@@ -1372,6 +1377,42 @@ fn char_display_width(c: char) -> usize {
 
 pub(super) fn display_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
+}
+
+fn render_update_modal(f: &mut Frame, area: Rect, tag: &str, app: &TuiApp) {
+    let lang = app.lang;
+    let theme = app.theme;
+    let tab = app.active_tab;
+    let accent = theme.region_accent(tab);
+    let popup = centered_rect_clamped(44, 68, 60, 9, area);
+    let title = Line::styled(
+        format!(" {} ", lang.modal_update_title()),
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    );
+    let block = theme.modal_block(title, None, accent);
+    let inner = block.inner(popup);
+    f.render_widget(Clear, popup);
+    f.render_widget(block, popup);
+    let lines = vec![
+        Line::styled(
+            lang.modal_update_versions(CURRENT_VERSION, tag),
+            Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(lang.modal_update_prompt()),
+        Line::raw(""),
+        Line::from(vec![
+            theme.kbd_span("y", true, tab),
+            Span::raw(format!(" {}   ", lang.modal_update_confirm())),
+            theme.kbd_span("n/Esc", false, tab),
+            Span::raw(format!(" {}", lang.modal_update_later())),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().fg(theme.text_secondary))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 // 渲染“确认删除”二次确认弹窗（含账号摘要与生效状态提醒）
@@ -1609,6 +1650,29 @@ mod tests {
                 assert!(footer.contains(&format!(" u  {}", lang.tui_key_update())));
                 assert!(footer.contains(&format!(" c  {}", lang.tui_key_clear())));
             }
+            assert!(wide.lines().last().unwrap().contains(&format!(" i  {}", lang.tui_key_import())));
+
+            app.modal = Modal::Import(Default::default());
+            for (width, height) in [(88, 26), (56, 16)] {
+                let import = render_to_string(&mut app, width, height);
+                assert!(import.contains(lang.modal_import_title()));
+                assert!(import.contains("Ctrl+V"));
+                assert!(import.contains(lang.modal_import_tools()));
+                assert!(import.contains(lang.modal_import_text_examples()));
+                assert!(import.contains("pt-example-1"));
+                assert!(import.contains("work=pt-example-2"));
+                assert!(import.contains("cn-dev,pt-example-3,cn,demo"));
+                assert!(import.contains(lang.modal_import_regions()));
+            }
+
+            app.modal = Modal::ConfirmUpdate {
+                tag: "v9.9.9".to_owned(),
+            };
+            let update = render_to_string(&mut app, 56, 16);
+            assert!(update.contains(lang.modal_update_title()));
+            assert!(update.contains(&lang.modal_update_versions(CURRENT_VERSION, "v9.9.9")));
+            assert!(update.contains(lang.modal_update_confirm()));
+            assert!(update.contains(lang.modal_update_later()));
         }
     }
 

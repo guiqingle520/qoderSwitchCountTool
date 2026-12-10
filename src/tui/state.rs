@@ -19,13 +19,14 @@ use crate::models::{
     pick_best_account, sort_snapshots, AccountRecord, AccountSnapshot, AppConfig, EnvTokenSet,
     FetchState, Region, RegionScope, SortBy,
 };
-use crate::runner::{configured_cli_bin, resolve_cli_bin};
+use crate::runner::{configured_cli_bin, pick_import_file_native, resolve_cli_bin};
 use crate::store::{add_account, remove_account};
 use crate::updater::{
     check_for_update_background, check_update, UpdateCheckCache, CURRENT_VERSION,
 };
 
 use super::modal_add::AddModalState;
+use super::modal_import::{verify_import, ImportBatch, ImportModalState};
 use super::modal_run_dir::{DirLoad, RunDirModalState};
 use super::save::ConfigSaver;
 use super::theme::Theme;
@@ -52,6 +53,14 @@ pub(super) enum TuiMessage {
         error: String,
     },
     UserTokensLoaded(EnvTokenSet),
+    ImportFilePicked {
+        request_id: u64,
+        result: Result<Option<PathBuf>, String>,
+    },
+    ImportVerified {
+        request_id: u64,
+        result: Result<ImportBatch, String>,
+    },
     DirLoaded {
         request_id: u64,
         recent: Option<Vec<String>>,
@@ -105,11 +114,13 @@ impl RegionTab {
 }
 
 // 当前激活的居中弹窗类型
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum Modal {
     None,
     Add(AddModalState),
+    Import(ImportModalState),
     ConfirmDelete { name: String },
+    ConfirmUpdate { tag: String },
     RunDir(Box<RunDirModalState>),
     Help,
 }
@@ -139,12 +150,14 @@ pub(super) struct TuiApp {
     pub(super) available_update: Option<UpdateCheckCache>,
     pub(super) checking_update: bool,
     manual_update_pending: bool,
+    update_prompt_pending: bool,
     pub(super) cli_bin_global: String,
     pub(super) cli_bin_cn: String,
     cli_bin_settings: Option<(String, Option<String>)>,
     cli_bin_revisions: [u64; 2],
     pub(super) hotkeys: String,
     pub(super) dir_request_id: u64,
+    import_request_id: u64,
     client: QoderClient,
     refresh_limiter: Arc<Semaphore>,
     pub(super) saver: ConfigSaver,
@@ -225,12 +238,14 @@ impl TuiApp {
             available_update: None,
             checking_update: false,
             manual_update_pending: false,
+            update_prompt_pending: false,
             cli_bin_global,
             cli_bin_cn,
             cli_bin_settings: None,
             cli_bin_revisions: [0; 2],
             hotkeys,
             dir_request_id: 0,
+            import_request_id: 0,
             client,
             refresh_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_ACCOUNT_FETCHES)),
             saver,
@@ -636,12 +651,122 @@ impl TuiApp {
     pub(super) fn modal_accepts_text_paste(&self) -> bool {
         match &self.modal {
             Modal::Add(state) => state.focus != super::modal_add::AddField::Region,
+            Modal::Import(state) => state.accepts_input(),
             Modal::RunDir(state) => {
                 state.focus == super::modal_run_dir::RunDirFocus::Input
                     && !state.is_picking_native()
             }
             _ => false,
         }
+    }
+
+    pub(super) fn start_import_picker(&mut self) {
+        let Modal::Import(state) = &mut self.modal else {
+            return;
+        };
+        if !state.accepts_input() {
+            return;
+        }
+        self.import_request_id += 1;
+        let request_id = self.import_request_id;
+        state.picking = true;
+        let path = state.file_path();
+        let tx = self.tx.clone();
+        let prompt = self.lang.modal_import_picker_prompt();
+        tokio::task::spawn_blocking(move || {
+            let initial_dir = if path.is_dir() {
+                Some(path)
+            } else {
+                path.parent()
+                    .filter(|dir| dir.is_dir())
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::current_dir().ok())
+            };
+            let result = pick_import_file_native(initial_dir.as_deref(), prompt)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(TuiMessage::ImportFilePicked { request_id, result });
+        });
+    }
+
+    pub(super) fn apply_import_file_pick(
+        &mut self,
+        request_id: u64,
+        result: Result<Option<PathBuf>, String>,
+    ) -> bool {
+        let Modal::Import(state) = &mut self.modal else {
+            return false;
+        };
+        if request_id != self.import_request_id || !state.picking {
+            return false;
+        }
+        state.picking = false;
+        match result {
+            Ok(Some(file)) => state.fill_file_path(file),
+            Ok(None) => {}
+            Err(error) => self.set_toast(self.lang.modal_import_pick_error(&error), true),
+        }
+        true
+    }
+
+    pub(super) fn start_import(&mut self, file: PathBuf) {
+        let Modal::Import(state) = &mut self.modal else {
+            return;
+        };
+        self.import_request_id += 1;
+        let request_id = self.import_request_id;
+        let config = self.config.clone();
+        let region = self.active_tab.as_region();
+        let lang = self.lang;
+        let client = self.client.clone();
+        let limiter = Arc::clone(&self.refresh_limiter);
+        let tx = self.tx.clone();
+        state.task = Some(tokio::spawn(async move {
+            let result = verify_import(file, config, region, lang, client, limiter).await;
+            let _ = tx.send(TuiMessage::ImportVerified { request_id, result });
+        }));
+    }
+
+    pub(super) fn apply_import(
+        &mut self,
+        request_id: u64,
+        result: Result<ImportBatch, String>,
+    ) -> bool {
+        let Modal::Import(state) = &mut self.modal else {
+            return false;
+        };
+        if request_id != self.import_request_id || state.task.take().is_none() {
+            return false;
+        }
+        let mut batch = match result {
+            Ok(batch) => batch,
+            Err(error) => {
+                self.set_toast(error, true);
+                return true;
+            }
+        };
+
+        let mut imported = 0;
+        for account in batch.verified {
+            if add_account(&mut self.config, account.clone(), false).is_err() {
+                batch.skipped += 1;
+                continue;
+            }
+            let mut snapshot =
+                AccountSnapshot::from_record(account, &self.process_tokens, &self.user_tokens);
+            snapshot.state = FetchState::Ok;
+            self.snapshots.push(snapshot);
+            imported += 1;
+        }
+        if imported > 0 {
+            self.save_pending = true;
+            self.sort_pending = true;
+        }
+        self.modal = Modal::None;
+        self.set_toast(
+            self.lang.modal_import_summary(imported, batch.skipped, batch.failed),
+            imported == 0,
+        );
+        true
     }
 
     // 按账号所属区域切换对应的全局 User 级 PAT 并刷新列表激活指示
@@ -791,22 +916,46 @@ impl TuiApp {
         });
     }
 
-    // 消费后台版本检查结果，更新顶栏提示徽章并在需要时弹出 Toast
+    pub(super) fn open_update_prompt(&mut self) -> bool {
+        if !matches!(self.modal, Modal::None) {
+            return false;
+        }
+        let Some(update) = &self.available_update else {
+            return false;
+        };
+        self.modal = Modal::ConfirmUpdate {
+            tag: update.latest_tag.clone(),
+        };
+        self.update_prompt_pending = false;
+        true
+    }
+
+    pub(super) fn show_pending_update_prompt(&mut self) -> bool {
+        self.update_prompt_pending && self.open_update_prompt()
+    }
+
+    // 记录后台检测结果，等待当前弹窗关闭后再询问是否更新。
     pub(super) fn apply_update_check(
         &mut self,
         result: std::result::Result<Option<UpdateCheckCache>, String>,
         manual: bool,
     ) -> bool {
         self.checking_update = false;
-        let manual = manual || std::mem::take(&mut self.manual_update_pending);
+        let manual = std::mem::take(&mut self.manual_update_pending) || manual;
         match result {
             Ok(Some(cache)) => {
                 let tag = cache.latest_tag.clone();
+                self.update_prompt_pending |= manual
+                    || self
+                        .available_update
+                        .as_ref()
+                        .is_none_or(|previous| previous.latest_tag != tag);
                 self.available_update = Some(cache);
                 self.set_toast(self.lang.toast_update_available(&tag), false);
                 true
             }
             Ok(None) => {
+                self.update_prompt_pending = false;
                 let cleared = self.available_update.take().is_some();
                 if manual {
                     self.set_toast(self.lang.toast_up_to_date(CURRENT_VERSION), false);
@@ -899,6 +1048,37 @@ impl TuiApp {
 mod tests {
     use super::*;
     use crate::tui::tests::{account, test_app};
+
+    #[tokio::test]
+    async fn import_file_picker_preserves_input_on_cancel_and_waits_for_confirmation() {
+        let (mut app, mut messages) = test_app(vec![]);
+        app.modal = Modal::Import(ImportModalState::default());
+        app.handle_import_paste("previous.csv");
+        let Modal::Import(state) = &mut app.modal else {
+            panic!("expected import dialog");
+        };
+        state.picking = true;
+        app.import_request_id = 2;
+        assert!(!app.apply_import_file_pick(1, Ok(Some(PathBuf::from("stale.txt")))));
+        assert!(app.apply_import_file_pick(2, Ok(None)));
+        let Modal::Import(state) = &mut app.modal else {
+            panic!("expected import dialog after cancellation");
+        };
+        assert_eq!(state.file_path(), PathBuf::from("previous.csv"));
+        assert!(state.accepts_input());
+
+        state.picking = true;
+        app.import_request_id = 3;
+        let file = PathBuf::from("带空格的 账号.json");
+        assert!(app.apply_import_file_pick(3, Ok(Some(file.clone()))));
+        let Modal::Import(state) = &app.modal else {
+            panic!("expected import dialog after file selection");
+        };
+        assert_eq!(state.file_path(), file);
+        assert!(state.accepts_input());
+        assert!(messages.try_recv().is_err());
+        assert!(app.config.accounts.is_empty());
+    }
 
     #[tokio::test]
     async fn one_data_batch_repartitions_tabs_and_restores_selected_aliases() {

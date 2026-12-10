@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
+use chrono::Utc;
 use serde::Deserialize;
 
 use crate::i18n::Language;
@@ -813,6 +814,37 @@ pub fn parse_import_content(content: &str) -> Result<Vec<ImportEntry>> {
     }
 
     Ok(entries)
+}
+
+/// Assign names and check conflicts against existing accounts and earlier entries.
+pub fn stage_import_accounts(
+    config: &AppConfig,
+    entries: Vec<ImportEntry>,
+    default_region: Region,
+    force: bool,
+    mut on_skip: impl FnMut(&str, &anyhow::Error),
+) -> Vec<AccountRecord> {
+    let mut draft = config.clone();
+    let mut staged = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let record = AccountRecord {
+            name: entry.name.unwrap_or_else(|| next_default_name(&draft)),
+            key: entry.key,
+            region: entry.region.unwrap_or(default_region),
+            detected_region: None,
+            base_url: None,
+            note: entry.note,
+            added_at: Utc::now(),
+            cached_profile: None,
+            cached_quota: None,
+            last_checked_at: None,
+        };
+        match add_account(&mut draft, record.clone(), force) {
+            Ok(()) => staged.push(record),
+            Err(error) => on_skip(&record.name, &error),
+        }
+    }
+    staged
 }
 
 #[cfg(test)]

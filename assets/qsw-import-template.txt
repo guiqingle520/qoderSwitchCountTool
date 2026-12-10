@@ -1,0 +1,12 @@
+# qsw 批量导入模板 / qsw account import template
+# 每行填写一个账号，有更多账号就继续往下加行。
+# Enter one account per line. Add rows for more accounts.
+# 将示例别名和 PAT 换成自己的，删除多余的示例行。
+# Replace the example names and PATs. Remove any unused rows.
+# 区域 / Regions: cn（国内版）, global（国际版）, auto（自动识别）
+# 备注可留空。区域留空时，TUI 使用当前页签。
+# The note is optional. A blank region uses the current TUI tab.
+name,key,region,note
+work,pt-example-1,cn,工作账号
+personal,pt-example-2,global,个人账号
+backup,pt-example-3,auto,备用账号
