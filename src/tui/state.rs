@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use chrono::{Local, Utc};
 use ratatui::widgets::TableState;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 
 use crate::api::{AccountFetchResult, QoderClient, MAX_CONCURRENT_ACCOUNT_FETCHES};
 use crate::env_switch::{
@@ -19,6 +19,7 @@ use crate::models::{
     pick_best_account, sort_snapshots, AccountRecord, AccountSnapshot, AppConfig, EnvTokenSet,
     FetchState, Region, RegionScope, SortBy,
 };
+use crate::proxy::ProxySettings;
 use crate::runner::{configured_cli_bin, pick_import_file_native, resolve_cli_bin};
 use crate::store::{add_account, remove_account};
 use crate::updater::{
@@ -27,6 +28,7 @@ use crate::updater::{
 
 use super::modal_add::AddModalState;
 use super::modal_import::{verify_import, ImportBatch, ImportModalState};
+use super::modal_proxy::ProxyModalState;
 use super::modal_run_dir::{DirLoad, RunDirModalState};
 use super::save::ConfigSaver;
 use super::theme::Theme;
@@ -35,11 +37,13 @@ use super::theme::Theme;
 #[derive(Debug)]
 pub(super) enum TuiMessage {
     AccountUpdated {
+        proxy_revision: u64,
         name: String,
         key: String,
         result: Box<AccountFetchResult>,
     },
     UpdateChecked {
+        proxy_revision: u64,
         result: std::result::Result<Option<UpdateCheckCache>, String>,
         manual: bool,
     },
@@ -121,6 +125,7 @@ pub(super) enum Modal {
     None,
     Add(AddModalState),
     Import(ImportModalState),
+    Proxy(ProxyModalState),
     ConfirmDelete { name: String },
     ConfirmUpdate { tag: String },
     RunDir(Box<RunDirModalState>),
@@ -161,6 +166,8 @@ pub(super) struct TuiApp {
     pub(super) dir_request_id: u64,
     import_request_id: u64,
     client: QoderClient,
+    pub(super) proxy_revision: u64,
+    proxy_changed: watch::Sender<()>,
     refresh_limiter: Arc<Semaphore>,
     pub(super) saver: ConfigSaver,
     pub(super) tx: mpsc::UnboundedSender<TuiMessage>,
@@ -249,6 +256,8 @@ impl TuiApp {
             dir_request_id: 0,
             import_request_id: 0,
             client,
+            proxy_revision: 0,
+            proxy_changed: watch::Sender::new(()),
             refresh_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_ACCOUNT_FETCHES)),
             saver,
             tx,
@@ -491,18 +500,49 @@ impl TuiApp {
     // 为单个账号派生后台异步请求任务，完成后通过 channel 回传结果
     fn spawn_refresh_for(&mut self, account: AccountRecord) {
         let client = self.client.clone();
+        let proxy_revision = self.proxy_revision;
+        let mut proxy_changed = self.proxy_changed.subscribe();
         let tx = self.tx.clone();
         let limiter = Arc::clone(&self.refresh_limiter);
         self.in_flight += 1;
 
         tokio::spawn(async move {
-            let result = Box::new(client.fetch_account_limited(&account, &limiter).await);
+            let result = tokio::select! {
+                biased;
+                _ = proxy_changed.changed() => return,
+                result = client.fetch_account_limited(&account, &limiter) => Box::new(result),
+            };
             let _ = tx.send(TuiMessage::AccountUpdated {
+                proxy_revision,
                 name: account.name,
                 key: account.key,
                 result,
             });
         });
+    }
+
+    pub(super) fn apply_proxy_settings(&mut self, proxy: ProxySettings) -> anyhow::Result<()> {
+        if self.config.settings.proxy == proxy {
+            return Ok(());
+        }
+        let mut settings = self.config.settings.clone();
+        settings.proxy = proxy;
+        let client = QoderClient::new(&settings, self.lang)?;
+        self.config.settings = settings;
+        self.client = client;
+        self.proxy_revision += 1;
+        self.proxy_changed.send_replace(());
+        self.in_flight = 0;
+        let manual_check = std::mem::take(&mut self.manual_update_pending);
+        let was_checking = std::mem::take(&mut self.checking_update);
+        self.queue_config_save();
+        if !self.snapshots.is_empty() {
+            self.refresh_all();
+        }
+        if was_checking {
+            self.spawn_update_check(manual_check);
+        }
+        Ok(())
     }
 
     // 同时使用 `name && key` 匹配，避免更新刷新期间被删除或替换的账号。
@@ -654,6 +694,7 @@ impl TuiApp {
         match &self.modal {
             Modal::Add(state) => state.focus != super::modal_add::AddField::Region,
             Modal::Import(state) => state.accepts_input(),
+            Modal::Proxy(state) => state.accepts_input(),
             Modal::RunDir(state) => {
                 state.focus == super::modal_run_dir::RunDirFocus::Input
                     && !state.is_picking_native()
@@ -900,21 +941,37 @@ impl TuiApp {
 
         let tx = self.tx.clone();
         let timeout_secs = self.config.settings.timeout_secs;
+        let proxy = self.config.settings.proxy.clone();
+        let proxy_revision = self.proxy_revision;
+        let mut proxy_changed = self.proxy_changed.subscribe();
         tokio::spawn(async move {
-            let result = if manual {
-                match check_update(None, timeout_secs).await {
-                    Ok(res) => Ok(res.has_update.then(|| UpdateCheckCache {
-                        checked_at: Utc::now(),
-                        latest_tag: res.release.tag_name,
-                        latest_version: res.release.version,
-                        html_url: res.release.html_url,
-                    })),
-                    Err(e) => Err(e.to_string()),
+            let check = async {
+                if manual {
+                    check_update(None, timeout_secs, &proxy)
+                        .await
+                        .map(|res| {
+                            res.has_update.then(|| UpdateCheckCache {
+                                checked_at: Utc::now(),
+                                latest_tag: res.release.tag_name,
+                                latest_version: res.release.version,
+                                html_url: res.release.html_url,
+                            })
+                        })
+                        .map_err(|err| err.to_string())
+                } else {
+                    Ok(check_for_update_background(timeout_secs, false, &proxy).await)
                 }
-            } else {
-                Ok(check_for_update_background(timeout_secs, false).await)
             };
-            let _ = tx.send(TuiMessage::UpdateChecked { result, manual });
+            let result = tokio::select! {
+                biased;
+                _ = proxy_changed.changed() => return,
+                result = check => result,
+            };
+            let _ = tx.send(TuiMessage::UpdateChecked {
+                proxy_revision,
+                result,
+                manual,
+            });
         });
     }
 

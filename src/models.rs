@@ -350,6 +350,8 @@ pub struct AppSettings {
     /// OpenAPI 请求超时时间（秒）。
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub proxy: crate::proxy::ProxySettings,
     /// 界面默认显示语言。
     #[serde(default)]
     pub language: Language,
@@ -374,6 +376,7 @@ impl Default for AppSettings {
             cli_bin: default_cli_bin(),
             cn_cli_bin: None,
             timeout_secs: default_timeout_secs(),
+            proxy: crate::proxy::ProxySettings::default(),
             language: Language::default(),
             recent_dirs: Vec::new(),
         }

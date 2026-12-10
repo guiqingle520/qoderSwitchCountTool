@@ -201,6 +201,7 @@ eval "$(qsw env --clear --shell bash)"
 | `s` | Cycle sort order (Remaining / Name / Usage % / Region) |
 | `c` | Clear User PAT for the active tab (`QODER_PERSONAL_ACCESS_TOKEN` or `QODERCN_PERSONAL_ACCESS_TOKEN`) |
 | `u` | Check for updates or reopen the update confirmation |
+| `p` | Open network proxy settings |
 | `l` | Toggle Simplified Chinese / English UI and save |
 | `?` | Open full keyboard shortcuts and status legend overlay |
 | `q` / `Esc` / `Ctrl+C` | Quit TUI |
@@ -228,6 +229,18 @@ Local state is stored under `qoder-switch/` in the OS config directory (overrida
 
 - `accounts.json`: Saved accounts, cached quota/profile data, and settings (`0600` permissions on Unix).
 - `update-check.json`: Cached latest GitHub release check metadata.
+
+### Network proxy
+
+Run `qsw` and press `p`. Use `←` / `→` to change the mode, `Enter` to save, or `Esc` to cancel.
+
+- **Use environment (default)** reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`.
+- **Manual** uses a proxy URL with an explicit port, such as `http://127.0.0.1:7890`. HTTP, HTTPS, SOCKS5, and SOCKS5H are supported. Use `Tab` to move between fields and `F2` to show or hide the URL. For authentication, include `username:password@` in the URL and percent-encode special characters in the credentials.
+- **Direct** ignores proxy environment variables.
+
+Separate manual bypass rules with commas or newlines. `example.com` matches the domain and its subdomains, `127.0.0.1` matches that IP exactly, `*.example.com` matches subdomains, and `*` bypasses the proxy for all destinations.
+
+Settings are saved to `accounts.json` and used for qsw's OpenAPI and GitHub update requests. Launched `qodercli` / `qoderclicn` processes use their own proxy configuration. On Windows, the saved proxy URL is encrypted with DPAPI.
 
 ### Local key encryption (Windows DPAPI)
 

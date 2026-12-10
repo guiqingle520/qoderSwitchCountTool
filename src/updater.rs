@@ -20,6 +20,7 @@ use tar::Archive;
 use zip::ZipArchive;
 
 use crate::i18n::Language;
+use crate::proxy::ProxySettings;
 use crate::store::config_dir;
 
 /// 默认跟踪的 GitHub 仓库（`owner/repo`）。
@@ -333,21 +334,20 @@ pub fn cached_available_update() -> Option<UpdateCheckCache> {
 }
 
 // 构造请求 GitHub REST API 的客户端与单次查询（带清晰 404 / 限流错误提示）
-fn update_http_client() -> Result<&'static reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
-        std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent(concat!("qoder-switch/", env!("CARGO_PKG_VERSION")))
-                .build()
-        })
-        .as_ref()
-        .map_err(|err| anyhow::anyhow!("Failed to initialize update HTTP client: {err}"))
+fn update_http_client(proxy: &ProxySettings) -> Result<reqwest::Client> {
+    proxy
+        .http_builder(Language::effective())?
+        .user_agent(concat!("qoder-switch/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("Failed to initialize update HTTP client")
 }
 
-async fn request_release_url(url: &str, timeout: Duration) -> Result<(u16, String)> {
-    let mut req = update_http_client()?
+async fn request_release_url(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<(u16, String)> {
+    let mut req = client
         .get(url)
         .timeout(timeout)
         .header("Accept", "application/vnd.github+json")
@@ -370,7 +370,12 @@ async fn request_release_url(url: &str, timeout: Duration) -> Result<(u16, Strin
 }
 
 /// 从 GitHub Releases API 获取最新正式版或指定 tag 的 Release 信息。
-pub async fn fetch_release(target_version: Option<&str>, timeout_secs: u64) -> Result<ReleaseInfo> {
+async fn fetch_release(
+    target_version: Option<&str>,
+    timeout_secs: u64,
+    proxy: &ProxySettings,
+) -> Result<ReleaseInfo> {
+    let client = update_http_client(proxy)?;
     let api_base = github_api_base();
     let repo = github_repo();
     let timeout = Duration::from_secs(timeout_secs.max(3));
@@ -378,7 +383,7 @@ pub async fn fetch_release(target_version: Option<&str>, timeout_secs: u64) -> R
     let (status, body) = match target_version {
         None => {
             let url = format!("{api_base}/repos/{repo}/releases/latest");
-            request_release_url(&url, timeout).await?
+            request_release_url(&client, &url, timeout).await?
         }
         Some(raw) => {
             let trimmed = raw.trim();
@@ -391,11 +396,11 @@ pub async fn fetch_release(target_version: Option<&str>, timeout_secs: u64) -> R
                 format!("v{trimmed}")
             };
             let url = format!("{api_base}/repos/{repo}/releases/tags/{normalized}");
-            let (st, txt) = request_release_url(&url, timeout).await?;
+            let (st, txt) = request_release_url(&client, &url, timeout).await?;
             // 若带 `v` 的 tag 未找到且用户输入原本不带 `v`，则回退查询原始 tag 名称
             if st == 404 && normalized != trimmed {
                 let fallback_url = format!("{api_base}/repos/{repo}/releases/tags/{trimmed}");
-                request_release_url(&fallback_url, timeout).await?
+                request_release_url(&client, &fallback_url, timeout).await?
             } else {
                 (st, txt)
             }
@@ -424,8 +429,12 @@ pub async fn fetch_release(target_version: Option<&str>, timeout_secs: u64) -> R
 }
 
 /// 实时检测是否存在新版本（查询最新版时顺带刷新本地 `update-check.json` 缓存）。
-pub async fn check_update(target_version: Option<&str>, timeout_secs: u64) -> Result<UpdateCheckResult> {
-    let release = fetch_release(target_version, timeout_secs).await?;
+pub async fn check_update(
+    target_version: Option<&str>,
+    timeout_secs: u64,
+    proxy: &ProxySettings,
+) -> Result<UpdateCheckResult> {
+    let release = fetch_release(target_version, timeout_secs, proxy).await?;
     let has_update = is_newer_version(CURRENT_VERSION, &release.version);
 
     if target_version.is_none() {
@@ -452,6 +461,7 @@ pub async fn check_update(target_version: Option<&str>, timeout_secs: u64) -> Re
 pub async fn check_for_update_background(
     timeout_secs: u64,
     force_refresh: bool,
+    proxy: &ProxySettings,
 ) -> Option<UpdateCheckCache> {
     if !force_refresh && is_auto_check_disabled() {
         return None;
@@ -474,7 +484,7 @@ pub async fn check_for_update_background(
     }
 
     let bounded_timeout = timeout_secs.clamp(2, 6);
-    match check_update(None, bounded_timeout).await {
+    match check_update(None, bounded_timeout, proxy).await {
         Ok(res) => res.has_update.then(|| UpdateCheckCache {
             checked_at: Utc::now(),
             latest_tag: res.release.tag_name,
@@ -741,6 +751,7 @@ pub async fn download_and_install_update(
     release: &ReleaseInfo,
     timeout_secs: u64,
     lang: Language,
+    proxy: &ProxySettings,
 ) -> Result<PathBuf> {
     let target = current_platform_target()?;
     let asset = release
@@ -755,7 +766,7 @@ pub async fn download_and_install_update(
         })?;
 
     // 下载资产时绝不附带 GitHub Authorization 请求头，防止重定向到对象存储 CDN 时触发 400/403
-    let dl_client = update_http_client()?;
+    let dl_client = update_http_client(proxy)?;
     let timeout = Duration::from_secs(timeout_secs.max(120));
 
     match lang {

@@ -8,6 +8,7 @@ mod env_switch;
 mod format;
 mod i18n;
 mod models;
+mod proxy;
 mod runner;
 mod store;
 mod tui;
@@ -77,7 +78,7 @@ async fn run() -> Result<()> {
         .lang
         .or_else(Language::from_env)
         .unwrap_or(cfg.settings.language);
-    let client = QoderClient::new(cfg.settings.timeout_secs)?;
+    let client = QoderClient::new(&cfg.settings, lang)?;
 
     // 未指定子命令时默认启动交互式 TUI 面板
     match cli.command.unwrap_or(Commands::Tui) {
@@ -92,6 +93,7 @@ async fn run() -> Result<()> {
                 } => {
                     // 重新加载一次配置，确保感知到 TUI 运行期间修改的设置与最近目录历史
                     let mut latest_cfg = load_config().unwrap_or(cfg);
+                    let client = QoderClient::new(&latest_cfg.settings, lang)?;
                     // TUI 可能在探测完成前就退出（例如用户立即按 `x`），此处兜底解析 `Auto` 区域，
                     // 避免 CN 账号被误当作国际版而调用 `qodercli` 与 `QODER_PERSONAL_ACCESS_TOKEN`
                     let resolved = match ensure_resolved_region(&mut latest_cfg, &client, &account.name)
@@ -127,7 +129,8 @@ async fn run() -> Result<()> {
                 }
                 // 退出面板后，下载并安装用户确认的版本。
                 TuiExitAction::Update { tag } => {
-                    handle_update(&cfg, false, Some(tag), false, lang).await?;
+                    let latest_cfg = load_config()?;
+                    handle_update(&latest_cfg, false, Some(tag), false, lang).await?;
                 }
             }
         }
@@ -332,9 +335,10 @@ async fn handle_ls(
         )
     } else {
         // 表格展示模式下并发执行账号积分刷新与静默版本检测（受 12 小时缓存节流与 `QSW_NO_UPDATE_CHECK` 控制）
+        let proxy = cfg.settings.proxy.clone();
         let (snaps_res, hint) = tokio::join!(
             refresh_snapshots(cfg, client, true),
-            check_for_update_background(3, false)
+            check_for_update_background(3, false, &proxy)
         );
         (snaps_res?, hint)
     };
@@ -908,7 +912,12 @@ async fn handle_update(
         lang.cli_update_checking(CURRENT_VERSION, version.as_deref())
     );
 
-    let res = check_update(version.as_deref(), cfg.settings.timeout_secs).await?;
+    let res = check_update(
+        version.as_deref(),
+        cfg.settings.timeout_secs,
+        &cfg.settings.proxy,
+    )
+    .await?;
     let published = res
         .release
         .published_at
@@ -961,8 +970,13 @@ async fn handle_update(
         return Ok(());
     }
 
-    let installed_path =
-        download_and_install_update(&res.release, cfg.settings.timeout_secs, lang).await?;
+    let installed_path = download_and_install_update(
+        &res.release,
+        cfg.settings.timeout_secs,
+        lang,
+        &cfg.settings.proxy,
+    )
+    .await?;
     println!(
         "{}",
         lang.cli_update_done(&res.release.tag_name, &installed_path.display().to_string())
