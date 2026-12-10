@@ -53,6 +53,8 @@ pub(super) enum TuiMessage {
         error: String,
     },
     UserTokensLoaded(EnvTokenSet),
+    #[cfg(windows)]
+    PathRegistered(Result<(), String>),
     ImportFilePicked {
         request_id: u64,
         result: Result<Option<PathBuf>, String>,

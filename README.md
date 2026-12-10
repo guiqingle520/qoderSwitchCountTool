@@ -47,7 +47,7 @@
 | macOS Apple Silicon (`arm64`) | `qsw-macos-arm64.tar.gz` |
 | 校验文件 | `SHA256SUMS.txt` |
 
-解压后将二进制文件放入 `PATH` 目录即可全局调用，或在解压目录直接运行 `./qsw.exe`（Windows）/ `./qsw`（macOS）。
+Windows 下，将 `qsw.exe` 放在常用目录并打开面板一次，工具会自动把该目录加入当前用户的 `PATH`。之后新开终端即可直接运行 `qsw`。macOS 下，可将二进制文件放入已有的 `PATH` 目录，或在解压目录运行 `./qsw`。
 
 ### 从源码构建
 
@@ -96,7 +96,7 @@ qsw run --best -- -p "hello"
 | `qsw use [NAME]` | `switch` | `--best`、`--region <all\|global\|cn>` | 切换 Windows User 级 PAT 至指定账号；`--best` 时在 `--region` 范围内择优 |
 | `qsw auto` | — | `--region <all\|global\|cn>` | `qsw use --best` 的快捷方式（`--region` 限定择优范围） |
 | `qsw clear` | `logout` | `--region <all\|global\|cn>` | 清除 User 级 PAT（默认 `all` 同时清除国际版/国内版），恢复 `~/.qoder` / `~/.qoder-cn` 浏览器登录 |
-| `qsw run [NAME]` | — | `--best`、`--browser`、`--region <auto\|global\|cn>`、`-d/--dir <DIR>`、`--pick`、`-- <ARGS>...` | 不改全局环境，按账号区域自动匹配 `qodercli` / `qoderclicn` 在指定目录单次运行 |
+| `qsw run [NAME]` | — | `--best`、`--browser`、`--user`、`--region <auto\|global\|cn>`、`-d/--dir <DIR>`、`--pick`、`-- <ARGS>...` | 按区域启动 `qodercli` 或 `qoderclicn`，凭据仅注入本次启动的进程 |
 | `qsw env [NAME]` | — | `--clear`、`--region <all\|global\|cn>`、`--shell <powershell\|cmd\|bash>` | 输出在当前 Shell 设置或清除对应区域 PAT 的语句 |
 | `qsw init <SHELL>` | — | `--install`、`--profile-path <PATH>` | 输出 Shell 包装脚本或安装到 PowerShell Profile |
 | `qsw status` | `current` | `--verify-cli`、`--json` | 查看当前生效认证源与环境变量同步状态 |
@@ -130,6 +130,19 @@ qsw use --best --region cn
 - JSON 数组：字符串数组或包含 `name`、`key`/`token`/`personal_token`、`region`、`note` 的对象数组
 
 ## Shell 集成
+
+### Windows Orca 的 Qoder CLI 入口
+
+在 Orca 打开 **Settings → Agents**，分别展开两个 Agent。在 **命令**（Command）填新版 `qsw.exe` 的绝对路径，在 **参数**（Arguments）填该入口对应的参数。
+
+| Orca Agent | 命令（示例路径） | 参数 |
+| --- | --- | --- |
+| Qoder CLI | `C:\Tools\qsw\qsw.exe` | `run --user --region global --` |
+| Qoder CLI China | `C:\Tools\qsw\qsw.exe` | `run --user --region cn --` |
+
+`--` 后的参数会交给 Qoder CLI。例如，启用 YOLO 模式时，在对应的 **参数** 末尾追加 ` --yolo`。
+
+使用 Orca 的 **CLI** 入口启动。每次启动时，`qsw` 从 Windows 用户级环境读取所选地区的当前 PAT。用 TUI 或 `qsw use` 换号后，下次启动对应入口即可使用新的 PAT。若该地区没有设置 PAT，Qoder CLI 会使用本地浏览器登录。配置界面只需填写启动命令。
 
 ### Windows PowerShell
 
