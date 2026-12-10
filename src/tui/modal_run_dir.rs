@@ -138,6 +138,10 @@ impl RunDirModalState {
         }
     }
 
+    pub(super) fn is_picking_native(&self) -> bool {
+        self.picking_native
+    }
+
     fn recent_dirs(&self) -> &[String] {
         self.recent_dirs.as_deref().unwrap_or_default()
     }
@@ -404,7 +408,7 @@ impl TuiApp {
                 _ => None,
             },
             RunDirFocus::Recent => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up | KeyCode::Char('k' | 'K') => {
                     if state.recent_idx == 0 {
                         state.focus = RunDirFocus::Input;
                     } else {
@@ -412,7 +416,7 @@ impl TuiApp {
                     }
                     None
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Down | KeyCode::Char('j' | 'J') => {
                     if state.recent_idx + 1 >= state.recent_dirs().len() {
                         state.focus = RunDirFocus::Browse;
                     } else {
@@ -420,7 +424,7 @@ impl TuiApp {
                     }
                     None
                 }
-                KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
+                KeyCode::Right | KeyCode::Char('l' | 'L') | KeyCode::Enter => {
                     let Some(raw) = state.recent_dirs().get(state.recent_idx).cloned() else {
                         return;
                     };
@@ -434,7 +438,7 @@ impl TuiApp {
                 _ => None,
             },
             RunDirFocus::Browse => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up | KeyCode::Char('k' | 'K') => {
                     if state.browse_idx == 0 {
                         state.focus = focus_above_browse;
                     } else {
@@ -442,16 +446,18 @@ impl TuiApp {
                     }
                     None
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Down | KeyCode::Char('j' | 'J') => {
                     if state.browse_idx + 1 < state.total_browse_rows() {
                         state.browse_idx += 1;
                     }
                     None
                 }
-                KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') if !state.loading => {
+                KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h' | 'H')
+                    if !state.loading =>
+                {
                     state.parent_request()
                 }
-                KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter if !state.loading => {
+                KeyCode::Right | KeyCode::Char('l' | 'L') | KeyCode::Enter if !state.loading => {
                     let row = state.browse_idx;
                     if state.showing_drives {
                         state.browse_entries.get(row).cloned().map(DirRequest::Path)

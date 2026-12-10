@@ -344,6 +344,15 @@ fn dispatch_paste(app: &mut TuiApp, text: &str) -> bool {
     true
 }
 
+fn normalize_shortcut_char(c: char) -> char {
+    let mapped = match c {
+        '？' => '?',
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        other => other,
+    };
+    mapped.to_ascii_lowercase()
+}
+
 fn paste_burst(events: &[Event]) -> Option<(usize, String)> {
     let candidate = |key: &KeyEvent| match key.code {
         KeyCode::Char(ch) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => Some(ch),
@@ -352,20 +361,19 @@ fn paste_burst(events: &[Event]) -> Option<(usize, String)> {
         _ => None,
     };
     let mut characters = 0;
-    let mut separators = 0;
     let mut len = 0;
     for event in events {
         let Event::Key(key) = event else { break };
         if key.kind != KeyEventKind::Release {
             match candidate(key) {
-                Some('\n' | '\t') => separators += 1,
+                Some('\n' | '\t') => {}
                 Some(_) => characters += 1,
                 None => break,
             }
         }
         len += 1;
     }
-    if characters < 3 && (characters == 0 || separators == 0) {
+    if characters < 3 {
         return None;
     }
     let text = events[..len]
@@ -386,7 +394,7 @@ fn dispatch_input_batch(
     dirty: &mut bool,
 ) -> Option<TuiExitAction> {
     while let Some((event, rest)) = events.split_first() {
-        if merge_paste && matches!(app.modal, Modal::Add(_) | Modal::RunDir(_)) {
+        if merge_paste && app.modal_accepts_text_paste() {
             if let Some((len, text)) = paste_burst(events) {
                 *dirty |= dispatch_paste(app, &text);
                 events = &events[len..];
@@ -414,11 +422,10 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
             && match app.modal {
                 Modal::None => matches!(
                     key.code,
-                    KeyCode::Up
-                        | KeyCode::Down
-                        | KeyCode::Left
-                        | KeyCode::Right
-                        | KeyCode::Char('j' | 'k')
+                    KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                ) || matches!(
+                    key.code,
+                    KeyCode::Char(c) if matches!(normalize_shortcut_char(c), 'j' | 'k')
                 ),
                 Modal::Add(_) | Modal::RunDir(_) => matches!(
                     key.code,
@@ -436,7 +443,11 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
         }
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'q'))
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(
+            key.code,
+            KeyCode::Char(c) if matches!(normalize_shortcut_char(c), 'c' | 'q')
+        )
     {
         if app.close_active_modal() {
             *dirty = true;
@@ -445,52 +456,76 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
         return Some(TuiExitAction::Quit);
     }
 
+    let has_ctrl_or_alt = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
     match app.modal {
         Modal::Add(_) => app.handle_add_modal_key(key),
         Modal::ConfirmDelete { .. } => app.handle_delete_modal_key(key),
         Modal::RunDir(_) => app.handle_run_dir_modal_key(key),
         Modal::Help => app.handle_help_modal_key(key),
         Modal::None => match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Some(TuiExitAction::Quit),
-            KeyCode::Char('?') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.modal = Modal::Help;
-            }
+            KeyCode::Esc => return Some(TuiExitAction::Quit),
             KeyCode::Tab | KeyCode::BackTab => app.set_active_tab(app.active_tab.toggle()),
-            KeyCode::Left | KeyCode::Char('1') => app.set_active_tab(state::RegionTab::Global),
-            KeyCode::Right | KeyCode::Char('2') => app.set_active_tab(state::RegionTab::China),
-            KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
+            KeyCode::Left => app.set_active_tab(state::RegionTab::Global),
+            KeyCode::Right => app.set_active_tab(state::RegionTab::China),
+            KeyCode::Up => app.move_selection(-1),
+            KeyCode::Down => app.move_selection(1),
             KeyCode::Enter => {
                 if let Some(snap) = app.selected_snapshot().cloned() {
                     app.try_switch_selected(&snap.account);
+                } else {
+                    app.set_toast(app.lang.toast_no_accounts_add(), false);
                 }
             }
-            KeyCode::Char('x') => {
-                if let Some(snap) = app.selected_snapshot().cloned() {
-                    app.open_run_dir_modal(snap.account);
-                }
-            }
-            KeyCode::Char('b') => app.switch_best(),
-            KeyCode::Char('r') => app.refresh_all(),
-            KeyCode::Char('s') => app.cycle_sort(),
-            KeyCode::Char('c') => app.clear_current_region(),
-            KeyCode::Char('u' | 'U') => {
-                if app.available_update.is_some() {
-                    return Some(TuiExitAction::Update);
-                }
-                app.spawn_update_check(true);
-            }
-            KeyCode::Char('l' | 'L') => app.toggle_language(),
-            KeyCode::Char('a') => {
-                app.modal = Modal::Add(modal_add::AddModalState::for_region(
-                    app.active_tab.as_region(),
-                ));
-            }
-            KeyCode::Char('d') | KeyCode::Delete => {
+            KeyCode::Delete => {
                 if let Some(name) = app.selected_name() {
                     app.modal = Modal::ConfirmDelete { name };
+                } else {
+                    app.set_toast(app.lang.toast_no_accounts_add(), false);
                 }
             }
+            KeyCode::Char(c) if !has_ctrl_or_alt => match normalize_shortcut_char(c) {
+                'q' => return Some(TuiExitAction::Quit),
+                '?' => app.modal = Modal::Help,
+                '1' => app.set_active_tab(state::RegionTab::Global),
+                '2' => app.set_active_tab(state::RegionTab::China),
+                'k' => app.move_selection(-1),
+                'j' => app.move_selection(1),
+                'x' => {
+                    if let Some(snap) = app.selected_snapshot().cloned() {
+                        app.open_run_dir_modal(snap.account);
+                    } else {
+                        app.set_toast(app.lang.toast_no_accounts_add(), false);
+                    }
+                }
+                'b' => app.switch_best(),
+                'r' => app.refresh_all(),
+                's' => app.cycle_sort(),
+                'c' => app.clear_current_region(),
+                'u' => {
+                    if app.available_update.is_some() {
+                        return Some(TuiExitAction::Update);
+                    }
+                    app.spawn_update_check(true);
+                }
+                'l' => app.toggle_language(),
+                'a' => {
+                    app.modal = Modal::Add(modal_add::AddModalState::for_region(
+                        app.active_tab.as_region(),
+                    ));
+                }
+                'd' => {
+                    if let Some(name) = app.selected_name() {
+                        app.modal = Modal::ConfirmDelete { name };
+                    } else {
+                        app.set_toast(app.lang.toast_no_accounts_add(), false);
+                    }
+                }
+                _ if !c.is_ascii() => app.set_toast(app.lang.toast_ime_hint(), false),
+                _ => return None,
+            },
             _ => return None,
         },
     }
@@ -678,5 +713,180 @@ mod tests {
             }
             assert!(app.apply_dir_load(request_id, recent, result).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn caps_lock_uppercase_shortcuts_and_ctrl_combos_still_work() {
+        use crate::models::SortBy;
+        use crate::tui::save::ConfigSaver;
+        use crate::updater::UpdateCheckCache;
+
+        let (mut app, _) = test_app(vec![
+            account("alpha", Region::Global),
+            account("beta", Region::Global),
+        ]);
+        let (saver_tx, _) = mpsc::unbounded_channel();
+        app.saver = ConfigSaver::with_writer(saver_tx, |_| Ok(()));
+        let mut dirty = false;
+
+        // J / K move selection
+        assert_eq!(app.selected_name().as_deref(), Some("alpha"));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('J'))], true, &mut dirty).is_none());
+        assert_eq!(app.selected_name().as_deref(), Some("beta"));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('K'))], true, &mut dirty).is_none());
+        assert_eq!(app.selected_name().as_deref(), Some("alpha"));
+
+        // S cycles sort
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('S'))], true, &mut dirty).is_none());
+        assert_eq!(app.sort_by, SortBy::Name);
+
+        // L toggles language
+        assert_eq!(app.lang, Language::En);
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('L'))], true, &mut dirty).is_none());
+        assert_eq!(app.lang, Language::Zh);
+
+        // R triggers refresh
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('R'))], true, &mut dirty).is_none());
+        assert_eq!(app.in_flight, 2);
+
+        // B without cached healthy quota gives toast without touching registry
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('B'))], true, &mut dirty).is_none());
+        assert!(app.toast.as_ref().is_some_and(|(_, is_err, _)| *is_err));
+
+        // A opens Add modal; Ctrl+C (uppercase 'C' from CapsLock) closes it
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('A'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::Add(_)));
+        let ctrl_upper_c = Event::Key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL));
+        assert!(dispatch_input_batch(&mut app, &[ctrl_upper_c], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::None));
+
+        // D opens ConfirmDelete modal; Esc closes
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('D'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::ConfirmDelete { .. }));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Esc)], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::None));
+
+        // X opens RunDir modal; Ctrl+Q (uppercase 'Q' from CapsLock) closes it
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('X'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::RunDir(_)));
+        let ctrl_upper_q = Event::Key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::CONTROL));
+        assert!(dispatch_input_batch(
+            &mut app,
+            std::slice::from_ref(&ctrl_upper_q),
+            true,
+            &mut dirty
+        )
+        .is_none());
+        assert!(matches!(app.modal, Modal::None));
+
+        // U triggers Update exit action when an update is available
+        app.available_update = Some(UpdateCheckCache {
+            checked_at: chrono::Utc::now(),
+            latest_tag: "v9.9.9".to_string(),
+            latest_version: "9.9.9".to_string(),
+            html_url: "https://example.com".to_string(),
+        });
+        assert!(matches!(
+            dispatch_input_batch(&mut app, &[key(KeyCode::Char('U'))], true, &mut dirty),
+            Some(TuiExitAction::Update)
+        ));
+
+        // Q and Ctrl+Q (uppercase) quit when no modal is active
+        assert!(matches!(
+            dispatch_input_batch(&mut app, &[key(KeyCode::Char('Q'))], true, &mut dirty),
+            Some(TuiExitAction::Quit)
+        ));
+        assert!(matches!(
+            dispatch_input_batch(&mut app, &[ctrl_upper_q], true, &mut dirty),
+            Some(TuiExitAction::Quit)
+        ));
+
+        app.saver.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chinese_ime_fullwidth_shortcuts_and_hint_work() {
+        let (mut app, _) = test_app(vec![account("alpha", Region::Global)]);
+        let mut dirty = false;
+
+        // Fullwidth question mark opens and closes Help modal
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('？'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::Help));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('？'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::None));
+
+        // Fullwidth digits switch tabs
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('２'))], true, &mut dirty).is_none());
+        assert_eq!(app.active_tab, state::RegionTab::China);
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('１'))], true, &mut dirty).is_none());
+        assert_eq!(app.active_tab, state::RegionTab::Global);
+
+        // Fullwidth letter opens Add modal
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('Ａ'))], true, &mut dirty).is_none());
+        assert!(matches!(app.modal, Modal::Add(_)));
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Esc)], true, &mut dirty).is_none());
+
+        // Ordinary CJK character surfaces IME hint toast
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Char('啊'))], true, &mut dirty).is_none());
+        assert_eq!(
+            app.toast.as_ref().map(|(msg, is_err, _)| (msg.as_str(), *is_err)),
+            Some((app.lang.toast_ime_hint(), false))
+        );
+    }
+
+    #[tokio::test]
+    async fn paste_burst_does_not_swallow_navigation_or_short_typing_plus_enter() {
+        let (mut app, mut rx) = test_app(vec![account("alpha", Region::Global)]);
+        let mut dirty = false;
+
+        // 1. Short typing + Tab in Add modal must NOT trigger paste burst
+        assert!(dispatch_input_batch(
+            &mut app,
+            &[key(KeyCode::Char('a')), key(KeyCode::Char('x')), key(KeyCode::Tab)],
+            true,
+            &mut dirty
+        )
+        .is_none());
+        let Modal::Add(state) = &app.modal else {
+            panic!("expected add modal");
+        };
+        assert_eq!(state.name, "x");
+        assert_eq!(state.focus, modal_add::AddField::Key);
+
+        // 2. Rapid navigation in RunDir Browse mode must NOT be merged as paste
+        app.open_run_dir_modal(account("alpha", Region::Global));
+        let Some(TuiMessage::DirLoaded {
+            request_id,
+            recent,
+            result,
+        }) = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+            .await
+            .unwrap()
+        else {
+            panic!("expected initial directory load");
+        };
+        assert!(app.apply_dir_load(request_id, recent, result).is_none());
+
+        if let Modal::RunDir(ref mut state) = app.modal {
+            state.input = "keep-this".to_string();
+            state.focus = modal_run_dir::RunDirFocus::Browse;
+        }
+        assert!(dispatch_input_batch(
+            &mut app,
+            &[
+                key(KeyCode::Char('j')),
+                key(KeyCode::Char('j')),
+                key(KeyCode::Char('j')),
+                key(KeyCode::Char('k')),
+            ],
+            true,
+            &mut dirty
+        )
+        .is_none());
+        let Modal::RunDir(state) = &app.modal else {
+            panic!("expected run dir modal");
+        };
+        assert_eq!(state.input, "keep-this");
+        assert_eq!(state.focus, modal_run_dir::RunDirFocus::Browse);
     }
 }

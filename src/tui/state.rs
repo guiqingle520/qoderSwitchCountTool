@@ -138,6 +138,7 @@ pub(super) struct TuiApp {
     pub(super) modal: Modal,
     pub(super) available_update: Option<UpdateCheckCache>,
     pub(super) checking_update: bool,
+    manual_update_pending: bool,
     pub(super) cli_bin_global: String,
     pub(super) cli_bin_cn: String,
     cli_bin_settings: Option<(String, Option<String>)>,
@@ -223,6 +224,7 @@ impl TuiApp {
             modal: Modal::None,
             available_update: None,
             checking_update: false,
+            manual_update_pending: false,
             cli_bin_global,
             cli_bin_cn,
             cli_bin_settings: None,
@@ -624,9 +626,21 @@ impl TuiApp {
             key.code,
             crossterm::event::KeyCode::Esc
                 | crossterm::event::KeyCode::Enter
-                | crossterm::event::KeyCode::Char('?' | 'q')
+                | crossterm::event::KeyCode::Char('?' | '？' | 'q' | 'Q')
         ) {
             self.modal = Modal::None;
+        }
+    }
+
+    // 仅当弹窗当前焦点在单行文本输入框时，Windows 才应将快速连击按键合成为粘贴文本
+    pub(super) fn modal_accepts_text_paste(&self) -> bool {
+        match &self.modal {
+            Modal::Add(state) => state.focus != super::modal_add::AddField::Region,
+            Modal::RunDir(state) => {
+                state.focus == super::modal_run_dir::RunDirFocus::Input
+                    && !state.is_picking_native()
+            }
+            _ => false,
         }
     }
 
@@ -745,9 +759,14 @@ impl TuiApp {
     // 派发非阻塞后台版本检查任务（自动启动检测静默降级，手动按 `u` 检查则实时反馈结果）
     pub(super) fn spawn_update_check(&mut self, manual: bool) {
         if self.checking_update {
+            if manual {
+                self.manual_update_pending = true;
+                self.set_toast(self.lang.toast_checking_update(), false);
+            }
             return;
         }
         self.checking_update = true;
+        self.manual_update_pending = manual;
         if manual {
             self.set_toast(self.lang.toast_checking_update(), false);
         }
@@ -779,6 +798,7 @@ impl TuiApp {
         manual: bool,
     ) -> bool {
         self.checking_update = false;
+        let manual = manual || std::mem::take(&mut self.manual_update_pending);
         match result {
             Ok(Some(cache)) => {
                 let tag = cache.latest_tag.clone();
@@ -1167,5 +1187,24 @@ mod tests {
         let mut blank = sample_account("a5", Region::Auto, None);
         blank.base_url = Some("   ".to_string());
         assert!(TuiApp::is_region_unresolved(&blank));
+    }
+
+    #[tokio::test]
+    async fn manual_update_check_during_inflight_background_check_surfaces_feedback() {
+        let (mut app, _) = test_app(vec![]);
+        app.checking_update = true;
+        app.spawn_update_check(true);
+
+        assert_eq!(
+            app.toast.as_ref().map(|(msg, is_err, _)| (msg.as_str(), *is_err)),
+            Some((app.lang.toast_checking_update(), false))
+        );
+
+        let dirty = app.apply_update_check(Ok(None), false);
+        assert!(dirty);
+        assert_eq!(
+            app.toast.as_ref().map(|(msg, is_err, _)| (msg.as_str(), *is_err)),
+            Some((app.lang.toast_up_to_date(CURRENT_VERSION).as_str(), false))
+        );
     }
 }
