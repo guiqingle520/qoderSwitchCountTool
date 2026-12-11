@@ -161,8 +161,13 @@ qsw env work --shell powershell | Invoke-Expression
 
 ### Windows CMD
 
+`qsw use` 切换 Windows User 级 PAT。已有的 CMD 窗口可能继续使用旧的进程级 PAT。要按 User 级设置立即启动国际版，可直接运行 `qsw run --user --region global`（国内版用 `cn`）。
+
+如果需要在当前 CMD 直接运行 `qodercli`，先同步对应区域：
+
 ```bat
-for /f "delims=" %i in ('qsw env work --shell cmd') do %i
+for /f "delims=" %i in ('qsw env --region global --shell cmd') do @%i
+qsw status
 ```
 
 ### Windows Git Bash（Orca 等内置 Bash 终端）

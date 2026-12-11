@@ -677,15 +677,7 @@ async fn handle_use(
 
     let proc_tokens = read_process_tokens();
     if proc_tokens.for_region(target_region) != Some(target_key.as_str()) {
-        println!(
-            "{}",
-            lang.cli_apply_in_current_shell(&format_env_snippet_for(
-                RegionScope::from_region(target_region),
-                Some(&target_key),
-                ShellKind::PowerShell
-            ))
-        );
-        println!("{}", lang.cli_install_autosync_hint());
+        println!("{}", lang.cli_apply_in_current_shell(target_region));
     }
 
     Ok(())
@@ -818,7 +810,7 @@ async fn handle_run(
     Ok(())
 }
 
-// 处理 `qsw env`：按账号区域或 `--region` 输出供当前 Shell 求值的环境变量设置或清除语句
+// 处理 `qsw env`：输出当前 Shell 的 PAT 设置、清除或 User 级同步语句。
 async fn handle_env(
     cfg: &mut AppConfig,
     client: &QoderClient,
@@ -845,9 +837,8 @@ async fn handle_env(
         return Ok(());
     }
 
-    // 未传别名且未传 `--clear` 时，读取双区域 User 级持久令牌用于一次性同步到本终端会话
-    let user_tokens = read_user_persistent_tokens().unwrap_or_default();
-    println!("{}", format_env_sync_snippets(&user_tokens, shell));
+    let user_tokens = read_user_persistent_tokens()?;
+    println!("{}", format_env_sync_snippets(&user_tokens, region, shell));
     Ok(())
 }
 
@@ -1066,6 +1057,9 @@ fn print_region_status(
             cli_status,
         )
     );
+    if cfg!(windows) && process_token != user_token {
+        println!("{}", lang.cli_apply_in_current_shell(region));
+    }
     Ok(())
 }
 

@@ -349,13 +349,20 @@ pub fn format_env_snippet_for(scope: RegionScope, token: Option<&str>, shell: Sh
     format_env_snippet_for_key(scope.to_region().env_token_key(), token, shell)
 }
 
-/// 生成一次性将国际版与国内版 User 级令牌状态同步到当前 Shell 的语句。
-pub fn format_env_sync_snippets(tokens: &EnvTokenSet, shell: ShellKind) -> String {
-    [
-        format_env_snippet_for_key(ENV_TOKEN_KEY, tokens.global.as_deref(), shell),
-        format_env_snippet_for_key(ENV_CN_TOKEN_KEY, tokens.china.as_deref(), shell),
-    ]
-    .join("\n")
+/// 生成将指定区域的 User 级令牌状态同步到当前 Shell 的语句。
+pub fn format_env_sync_snippets(
+    tokens: &EnvTokenSet,
+    scope: RegionScope,
+    shell: ShellKind,
+) -> String {
+    scope
+        .regions()
+        .iter()
+        .map(|region| {
+            format_env_snippet_for_key(region.env_token_key(), tokens.for_region(*region), shell)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 生成 Bash / Git Bash 初始化与同步脚本：
@@ -639,6 +646,23 @@ mod tests {
         assert_eq!(
             format_env_snippet_for(RegionScope::China, None, ShellKind::PowerShell),
             "Remove-Item Env:QODERCN_PERSONAL_ACCESS_TOKEN -ErrorAction SilentlyContinue"
+        );
+    }
+
+    #[test]
+    fn syncing_user_tokens_only_emits_commands_for_requested_regions() {
+        let tokens = EnvTokenSet {
+            global: Some("pt-global-test".to_owned()),
+            china: None,
+        };
+        let global = format_env_sync_snippets(&tokens, RegionScope::Global, ShellKind::Cmd);
+        let china = format_env_sync_snippets(&tokens, RegionScope::China, ShellKind::Cmd);
+
+        assert_eq!(global, "set QODER_PERSONAL_ACCESS_TOKEN=pt-global-test");
+        assert_eq!(china, "set QODERCN_PERSONAL_ACCESS_TOKEN=");
+        assert_eq!(
+            format_env_sync_snippets(&tokens, RegionScope::All, ShellKind::Cmd),
+            format!("{global}\n{china}")
         );
     }
 
