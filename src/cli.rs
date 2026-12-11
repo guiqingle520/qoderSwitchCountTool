@@ -217,7 +217,7 @@ pub enum Commands {
         #[arg(long)]
         clear: bool,
 
-        /// Target region scope when using --clear (all clears both Global and CN)
+        /// Target region scope when clearing or syncing User PATs (all covers Global and CN)
         #[arg(long, value_enum, default_value_t = RegionScope::All)]
         region: RegionScope,
 

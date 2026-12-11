@@ -94,7 +94,6 @@ pub enum RegionScope {
 
 impl RegionScope {
     /// 返回该范围覆盖的具体区域列表（`All` 同时包含国际版与国内版）。
-    #[cfg(any(windows, test))]
     pub fn regions(self) -> &'static [Region] {
         match self {
             RegionScope::All => &[Region::Global, Region::China],

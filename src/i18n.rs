@@ -1219,24 +1219,23 @@ impl Language {
         }
     }
 
-    pub fn toast_switched(
-        self,
-        name: &str,
-        env_key: &str,
-        has_process_override: bool,
-    ) -> String {
+    pub fn toast_switched(self, name: &str, env_key: &str, has_process_override: bool) -> String {
         match (self, has_process_override) {
             (Language::Zh, true) => {
-                format!("已将 {env_key} 切换至 '{name}'（注意：当前终端存在同区域进程环境变量覆盖）")
+                format!(
+                    "User 级 PAT 已切换至 '{name}'。当前终端仍持有旧 PAT，可按 x 用所选账号启动。"
+                )
             }
             (Language::Zh, false) => {
-                format!("已将 {env_key} 切换至 '{name}'（User 环境变量已更新；新终端或 qsw init 自动同步）")
+                format!("已将 User 级 {env_key} 切换至 '{name}'。按 x 用所选账号启动。")
             }
             (Language::En, true) => {
-                format!("Switched {env_key} to '{name}' (note: current shell has a process override)")
+                format!("User PAT switched to '{name}'. This shell still has the old PAT. Press x to launch the selected account.")
             }
             (Language::En, false) => {
-                format!("Switched {env_key} to '{name}' (User env updated; new shells or qsw init auto-sync)")
+                format!(
+                    "User {env_key} switched to '{name}'. Press x to launch the selected account."
+                )
             }
         }
     }
@@ -1244,10 +1243,12 @@ impl Language {
     pub fn toast_switched_best(self, name: &str, env_key: &str, rem: &str) -> String {
         match self {
             Language::Zh => {
-                format!("已将 {env_key} 切换至本页签最多积分账号 '{name}'（剩余 {rem} 积分）")
+                format!(
+                    "已将 User 级 {env_key} 切换至本页签最多积分账号 '{name}'（剩余 {rem} 积分）"
+                )
             }
             Language::En => {
-                format!("Switched {env_key} to best account '{name}' in this tab ({rem} credits remaining)")
+                format!("Switched User {env_key} to best account '{name}' in this tab ({rem} credits remaining)")
             }
         }
     }
@@ -1725,22 +1726,32 @@ impl Language {
         }
     }
 
-    /// 提示用户在当前 PowerShell 会话立即生效。
-    pub fn cli_apply_in_current_shell(self, snippet: &str) -> String {
-        match self {
-            Language::Zh => format!("提示: 若要在当前 PowerShell 会话立即生效，请执行:\n  {snippet}"),
-            Language::En => format!(
-                "Tip: to apply in the current PowerShell session right now, run:\n  {snippet}"
+    /// 使用 User 级 PAT 启动或在当前终端同步指定区域。
+    pub fn cli_apply_in_current_shell(self, region: Region) -> String {
+        let scope = if region == Region::China { "cn" } else { "global" };
+        let run = format!("qsw run --user --region {scope}");
+        let sync = format!("qsw env --region {scope} --shell");
+        let (notice, launch_label, sync_label) = match self {
+            Language::Zh => (
+                "当前终端和 User 级 PAT 尚未同步。",
+                "用 User 级设置启动 Qoder",
+                "同步当前终端以便直接运行 Qoder CLI",
             ),
-        }
-    }
-
-    /// 提示安装 PowerShell 自动同步包装函数。
-    pub fn cli_install_autosync_hint(self) -> &'static str {
-        match self {
-            Language::Zh => "或执行一次安装自动同步: qsw init powershell --install",
-            Language::En => "Or install auto-sync once via: qsw init powershell --install",
-        }
+            Language::En => (
+                "This shell and the User PAT are out of sync.",
+                "Launch Qoder with the User setting",
+                "Sync this shell before running Qoder CLI directly",
+            ),
+        };
+        format!(
+            r#"  {notice}
+  {launch_label}
+    {run}
+  {sync_label}
+    CMD         for /f "delims=" %i in ('{sync} cmd') do @%i
+    PowerShell  {sync} powershell | Invoke-Expression
+    Bash        eval "$({sync} bash)""#
+        )
     }
 
     /// `qsw use` 未指定账号且未传 `--best` 的错误。
@@ -2023,7 +2034,7 @@ impl Language {
                 out.push_str(if synced {
                     "  同步状态       : 已同步\n"
                 } else {
-                    "  同步状态       : 未同步（请重启终端或执行 `qsw init powershell --install`）\n"
+                    "  同步状态       : 未同步\n"
                 });
                 if let Some(res) = cli_status {
                     match res {
@@ -2045,7 +2056,7 @@ impl Language {
                 out.push_str(if synced {
                     "  Sync Status           : Synced\n"
                 } else {
-                    "  Sync Status           : OUT OF SYNC (new terminal or `qsw init` needed)\n"
+                    "  Sync Status           : Out of sync\n"
                 });
                 if let Some(res) = cli_status {
                     match res {

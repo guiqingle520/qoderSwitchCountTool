@@ -161,8 +161,13 @@ qsw env work --shell powershell | Invoke-Expression
 
 ### Windows CMD
 
+`qsw use` changes the Windows User PAT. An open CMD window can still have the previous process PAT. Run `qsw run --user --region global` to launch Qoder with the User setting immediately. Use `cn` for the China edition.
+
+To run `qodercli` directly from the current CMD window, sync the corresponding region first:
+
 ```bat
-for /f "delims=" %i in ('qsw env work --shell cmd') do %i
+for /f "delims=" %i in ('qsw env --region global --shell cmd') do @%i
+qsw status
 ```
 
 ### Windows Git Bash (Orca / IDE Bash Terminals)
