@@ -24,7 +24,7 @@ use super::modal_add::render_add_modal;
 use super::modal_help::render_help_modal;
 use super::modal_import::render_import_modal;
 use super::modal_run_dir::render_run_dir_modal;
-use super::state::{Modal, RegionTab, TuiApp};
+use super::state::{Modal, RegionTab, TuiApp, UpdateFocus};
 use super::theme::{centered_rect_clamped, Theme};
 use super::SPINNER_FRAMES;
 
@@ -54,7 +54,7 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut TuiApp) {
         Modal::Import(state) => render_import_modal(f, area, app, state),
         Modal::Proxy(state) => super::modal_proxy::render_proxy_modal(f, area, state, app),
         Modal::ConfirmDelete { name } => render_delete_modal(f, area, name, app),
-        Modal::ConfirmUpdate { tag } => render_update_modal(f, area, tag, app),
+        Modal::ConfirmUpdate { tag, focus } => render_update_modal(f, area, tag, *focus, app),
         Modal::RunDir(state) => render_run_dir_modal(f, area, state, app.lang, app.theme),
         Modal::Help => render_help_modal(f, area, app),
     }
@@ -1381,12 +1381,12 @@ pub(super) fn display_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
 }
 
-fn render_update_modal(f: &mut Frame, area: Rect, tag: &str, app: &TuiApp) {
+fn render_update_modal(f: &mut Frame, area: Rect, tag: &str, focus: UpdateFocus, app: &TuiApp) {
     let lang = app.lang;
     let theme = app.theme;
     let tab = app.active_tab;
     let accent = theme.region_accent(tab);
-    let popup = centered_rect_clamped(44, 68, 60, 9, area);
+    let popup = centered_rect_clamped(44, 68, 60, 11, area);
     let title = Line::styled(
         format!(" {} ", lang.modal_update_title()),
         Style::default().fg(accent).add_modifier(Modifier::BOLD),
@@ -1395,19 +1395,49 @@ fn render_update_modal(f: &mut Frame, area: Rect, tag: &str, app: &TuiApp) {
     let inner = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
+    // 整体胶囊按钮：聚焦项用强调色底+白色粗体，未聚焦项用暗底灰字，Tab 切换时底色随之变化
+    let button = |label: &str, hotkey: &str, focused: bool| -> Span<'static> {
+        let style = if theme.is_no_color() {
+            if focused {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default().fg(theme.text_secondary)
+            }
+        } else if focused {
+            Style::default()
+                .fg(theme.text_primary)
+                .bg(accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(theme.text_secondary)
+                .bg(theme.bg_kbd)
+        };
+        Span::styled(format!(" {label} {hotkey} "), style)
+    };
     let lines = vec![
         Line::styled(
             lang.modal_update_versions(CURRENT_VERSION, tag),
-            Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
         ),
         Line::raw(lang.modal_update_prompt()),
         Line::raw(""),
         Line::from(vec![
-            theme.kbd_span("y", true, tab),
-            Span::raw(format!(" {}   ", lang.modal_update_confirm())),
-            theme.kbd_span("n/Esc", false, tab),
-            Span::raw(format!(" {}", lang.modal_update_later())),
+            button(
+                lang.modal_update_confirm(),
+                "y",
+                focus == UpdateFocus::Confirm,
+            ),
+            Span::raw("  "),
+            button(lang.modal_update_later(), "n", focus == UpdateFocus::Later),
         ]),
+        Line::raw(""),
+        Line::styled(
+            lang.modal_update_keys(),
+            Style::default().fg(theme.text_muted),
+        ),
     ];
     f.render_widget(
         Paragraph::new(lines)
@@ -1686,6 +1716,7 @@ mod tests {
 
             app.modal = Modal::ConfirmUpdate {
                 tag: "v9.9.9".to_owned(),
+                focus: UpdateFocus::Confirm,
             };
             let update = render_to_string(&mut app, 56, 16);
             assert!(update.contains(lang.modal_update_title()));

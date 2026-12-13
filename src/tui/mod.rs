@@ -528,13 +528,27 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
         Modal::Import(_) => app.handle_import_key(key),
         Modal::Proxy(_) => app.handle_proxy_key(key),
         Modal::ConfirmDelete { .. } => app.handle_delete_modal_key(key),
-        Modal::ConfirmUpdate { ref tag } => match key.code {
+        Modal::ConfirmUpdate { ref tag, ref mut focus } => match key.code {
             KeyCode::Char(c) if !has_ctrl_or_alt && normalize_shortcut_char(c) == 'y' => {
                 return Some(TuiExitAction::Update { tag: tag.clone() });
             }
             KeyCode::Char(c) if !has_ctrl_or_alt && normalize_shortcut_char(c) == 'n' => {
                 app.close_active_modal();
             }
+            KeyCode::Tab | KeyCode::Right => {
+                *focus = state::UpdateFocus::Later;
+            }
+            KeyCode::BackTab | KeyCode::Left => {
+                *focus = state::UpdateFocus::Confirm;
+            }
+            KeyCode::Enter => match *focus {
+                state::UpdateFocus::Confirm => {
+                    return Some(TuiExitAction::Update { tag: tag.clone() });
+                }
+                state::UpdateFocus::Later => {
+                    app.close_active_modal();
+                }
+            },
             KeyCode::Esc => {
                 app.close_active_modal();
             }
@@ -996,9 +1010,44 @@ mod tests {
 
         app.close_active_modal();
         assert!(app.show_pending_update_prompt());
-        assert!(matches!(app.modal, Modal::ConfirmUpdate { .. }));
+        assert!(matches!(
+            app.modal,
+            Modal::ConfirmUpdate {
+                focus: state::UpdateFocus::Confirm,
+                ..
+            }
+        ));
+        // Tab 把焦点移到「稍后」，此时 Enter 取消而不是更新
+        assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Tab)], true, &mut dirty).is_none());
+        assert!(matches!(
+            app.modal,
+            Modal::ConfirmUpdate {
+                focus: state::UpdateFocus::Later,
+                ..
+            }
+        ));
         assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Enter)], true, &mut dirty).is_none());
-        assert!(matches!(app.modal, Modal::ConfirmUpdate { .. }));
+        assert!(matches!(app.modal, Modal::None));
+        // 重新打开默认聚焦「现在更新」，Enter 直接确认更新；← 可切回
+        assert!(app.open_update_prompt());
+        assert!(dispatch_input_batch(
+            &mut app,
+            &[key(KeyCode::Right), key(KeyCode::Left)],
+            true,
+            &mut dirty
+        )
+        .is_none());
+        assert!(matches!(
+            app.modal,
+            Modal::ConfirmUpdate {
+                focus: state::UpdateFocus::Confirm,
+                ..
+            }
+        ));
+        assert!(matches!(
+            dispatch_input_batch(&mut app, &[key(KeyCode::Enter)], true, &mut dirty),
+            Some(TuiExitAction::Update { tag }) if tag == "v9.9.9"
+        ));
         assert!(dispatch_input_batch(&mut app, &[key(KeyCode::Esc)], true, &mut dirty).is_none());
         assert!(app.available_update.is_some());
         app.apply_update_check(Ok(Some(update)), false);
