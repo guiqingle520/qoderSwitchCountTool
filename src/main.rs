@@ -14,7 +14,7 @@ mod store;
 mod tui;
 mod updater;
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -127,10 +127,17 @@ async fn run() -> Result<()> {
                         std::process::exit(code);
                     }
                 }
-                // 退出面板后，下载并安装用户确认的版本。
+                // 退出面板后，下载并安装用户确认的版本；安装成功后自动以新版本重新启动面板
                 TuiExitAction::Update { tag } => {
                     let latest_cfg = load_config()?;
-                    handle_update(&latest_cfg, false, Some(tag), false, lang).await?;
+                    if handle_update(&latest_cfg, false, Some(tag), false, lang)
+                        .await?
+                        .is_some()
+                    {
+                        println!("{}", lang.cli_update_restarting());
+                        io::stdout().flush().ok();
+                        restart_after_update()?;
+                    }
                 }
             }
         }
@@ -250,7 +257,8 @@ async fn run() -> Result<()> {
             version,
             force,
         } => {
-            handle_update(&cfg, check, version, force, lang).await?;
+            // 纯 CLI 更新不做自动重启，仅提示安装结果
+            let _ = handle_update(&cfg, check, version, force, lang).await?;
         }
     }
 
@@ -897,7 +905,7 @@ async fn handle_update(
     version: Option<String>,
     force: bool,
     lang: Language,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     println!(
         "{}",
         lang.cli_update_checking(CURRENT_VERSION, version.as_deref())
@@ -928,12 +936,12 @@ async fn handle_update(
 
     if version.is_none() && !res.has_update && !force {
         println!("{}", lang.cli_update_already_latest());
-        return Ok(());
+        return Ok(None);
     }
 
     if version.is_some() && res.release.version == CURRENT_VERSION && !force {
         println!("{}", lang.cli_update_already_target(&res.release.tag_name));
-        return Ok(());
+        return Ok(None);
     }
 
     // 展示精简版发布说明，避免控制台刷屏
@@ -958,7 +966,7 @@ async fn handle_update(
             Some(v) => println!("{}", lang.cli_update_install_version_hint(v)),
             None => println!("{}", lang.cli_update_available_hint(&res.release.tag_name)),
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let installed_path = download_and_install_update(
@@ -973,7 +981,27 @@ async fn handle_update(
         lang.cli_update_done(&res.release.tag_name, &installed_path.display().to_string())
     );
 
-    Ok(())
+    Ok(Some(installed_path))
+}
+
+// 在线更新安装成功后以新版本二进制原地重启，保持用户停留在面板中无需手动再敲 qsw。
+// Unix 用 exec 直接替换当前进程；Windows 无法替换运行中的映像，先拉起新进程再立即退出旧进程，
+// 让出终端后由新二进制接管渲染。
+fn restart_after_update() -> Result<()> {
+    let exe = std::env::current_exe().context("Failed to locate the updated binary")?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        bail!("Failed to restart qsw after update: {err}");
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.spawn().context("Failed to restart qsw after update")?;
+        std::process::exit(0);
+    }
 }
 
 // 构造单区域环境变量与认证源状态摘要视图（供 `qsw status` 文本与 JSON 共用）
