@@ -20,9 +20,9 @@ use crate::models::{AccountRecord, AppConfig, Region};
 use crate::runner::normalize_dir_input;
 use crate::store::{parse_import_content, stage_import_accounts};
 
-use super::paste::{read_clipboard_text, sanitize_pasted_path};
+use super::paste::sanitize_pasted_path;
 use super::render::display_width;
-use super::state::{Modal, TuiApp};
+use super::state::{Modal, PasteTarget, TuiApp, TuiMessage};
 use super::theme::centered_rect_clamped;
 
 const IMPORT_TEMPLATE_NAME: &str = "qsw-import-template.txt";
@@ -143,23 +143,11 @@ impl TuiApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('v' | 'V') => {
-                    if let Some(text) = read_clipboard_text() {
-                        self.handle_import_paste(&text);
-                    }
+                    self.request_clipboard_paste(PasteTarget::Import);
                 }
                 KeyCode::Char('u' | 'U') => state.edit_path().clear(),
                 KeyCode::Char('o' | 'O') => self.start_import_picker(),
-                KeyCode::Char('s' | 'S') => {
-                    match std::env::current_dir().and_then(|dir| write_import_template(&dir)) {
-                        Ok(path) => {
-                            self.set_toast(self.lang.modal_import_template_saved(&path), false);
-                        }
-                        Err(error) => self.set_toast(
-                            self.lang.modal_import_template_error(IMPORT_TEMPLATE_NAME, &error),
-                            error.kind() != io::ErrorKind::AlreadyExists,
-                        ),
-                    }
-                }
+                KeyCode::Char('s' | 'S') => self.spawn_template_save(),
                 _ => {}
             }
             return;
@@ -186,6 +174,29 @@ impl TuiApp {
                 *state.edit_path() = sanitize_pasted_path(text);
             }
         }
+    }
+
+    // Ctrl+S：在后台线程写入导入模板文件，避免磁盘 IO 阻塞事件线程（重名失败保留 AlreadyExists 语义）
+    fn spawn_template_save(&mut self) {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = std::env::current_dir().and_then(|dir| write_import_template(&dir));
+            let _ = tx.send(TuiMessage::ImportTemplateSaved { result });
+        });
+    }
+
+    pub(super) fn apply_import_template_saved(
+        &mut self,
+        result: io::Result<PathBuf>,
+    ) -> bool {
+        match result {
+            Ok(path) => self.set_toast(self.lang.modal_import_template_saved(&path), false),
+            Err(error) => self.set_toast(
+                self.lang.modal_import_template_error(IMPORT_TEMPLATE_NAME, &error),
+                error.kind() != io::ErrorKind::AlreadyExists,
+            ),
+        }
+        true
     }
 }
 
@@ -261,6 +272,23 @@ pub(super) fn render_import_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::tests::test_app;
+
+    #[tokio::test]
+    async fn template_save_toast_distinguishes_success_existing_and_errors() {
+        let (mut app, _) = test_app(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(app.apply_import_template_saved(Ok(dir.path().join(IMPORT_TEMPLATE_NAME))));
+        assert!(!app.toast.as_ref().unwrap().1);
+
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        assert!(app.apply_import_template_saved(Err(denied)));
+        assert!(app.toast.as_ref().unwrap().1);
+
+        let exists = io::Error::new(io::ErrorKind::AlreadyExists, "exists");
+        assert!(app.apply_import_template_saved(Err(exists)));
+        assert!(!app.toast.as_ref().unwrap().1);
+    }
 
     #[test]
     fn saves_parseable_utf8_template_and_preserves_existing_file() {
