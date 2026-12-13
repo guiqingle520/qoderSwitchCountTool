@@ -2006,6 +2006,14 @@ impl Language {
         }
     }
 
+    /// TUI 内更新成功后的自动重启提示。
+    pub fn cli_update_restarting(self) -> &'static str {
+        match self {
+            Language::Zh => "正在以新版本重新启动…",
+            Language::En => "Restarting with the new version…",
+        }
+    }
+
     /// `qsw status` 单区域标题行。
     pub fn cli_status_region_title(self, region: Region, env_key: &str) -> String {
         match (self, region) {
