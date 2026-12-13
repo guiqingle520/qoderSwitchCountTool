@@ -1389,6 +1389,13 @@ impl Language {
         }
     }
 
+    pub fn modal_update_keys(self) -> &'static str {
+        match self {
+            Language::Zh => "Tab/←→ 切换焦点 · Enter 确认所选",
+            Language::En => "Tab/←→ switch focus · Enter confirms selection",
+        }
+    }
+
     pub fn toast_checking_update(self) -> &'static str {
         match self {
             Language::Zh => "正在检查 GitHub 最新版本...",

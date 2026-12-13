@@ -153,6 +153,13 @@ impl RegionTab {
     }
 }
 
+// 更新确认弹窗中当前聚焦的按钮（Tab/方向键切换，Enter 触发焦点项）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpdateFocus {
+    Confirm,
+    Later,
+}
+
 // 当前激活的居中弹窗类型
 #[derive(Debug)]
 pub(super) enum Modal {
@@ -161,7 +168,7 @@ pub(super) enum Modal {
     Import(ImportModalState),
     Proxy(ProxyModalState),
     ConfirmDelete { name: String },
-    ConfirmUpdate { tag: String },
+    ConfirmUpdate { tag: String, focus: UpdateFocus },
     RunDir(Box<RunDirModalState>),
     Help,
 }
@@ -1107,6 +1114,7 @@ impl TuiApp {
         };
         self.modal = Modal::ConfirmUpdate {
             tag: update.latest_tag.clone(),
+            focus: UpdateFocus::Confirm,
         };
         self.update_prompt_pending = false;
         true
