@@ -12,9 +12,9 @@ use crate::i18n::Language;
 use crate::models::{AccountRecord, Region};
 use crate::store::next_default_name;
 
-use super::paste::{read_clipboard_text, sanitize_pasted_single_line};
+use super::paste::sanitize_pasted_single_line;
 use super::render::display_width;
-use super::state::{Modal, RegionTab, TuiApp};
+use super::state::{Modal, PasteTarget, RegionTab, TuiApp};
 use super::theme::{centered_rect_clamped, Theme};
 
 // 新增账号弹窗的焦点输入字段
@@ -98,13 +98,11 @@ impl AddModalState {
 impl TuiApp {
     // 处理“新增账号”弹窗内的按键输入与保存逻辑
     pub(super) fn handle_add_modal_key(&mut self, key: KeyEvent) {
-        // Ctrl+V：读取系统剪贴板并按安全粘贴规则写入当前聚焦字段
+        // Ctrl+V：后台读取系统剪贴板，结果经 ClipboardLoaded 回填，避免事件线程被剪贴板占用阻塞
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
         {
-            if let Some(text) = read_clipboard_text() {
-                self.handle_add_modal_paste(&text);
-            }
+            self.request_clipboard_paste(PasteTarget::Add);
             return;
         }
 

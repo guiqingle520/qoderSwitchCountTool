@@ -30,8 +30,27 @@ use super::modal_add::AddModalState;
 use super::modal_import::{verify_import, ImportBatch, ImportModalState};
 use super::modal_proxy::ProxyModalState;
 use super::modal_run_dir::{DirLoad, RunDirModalState};
+use super::paste::read_clipboard_text;
 use super::save::ConfigSaver;
 use super::theme::Theme;
+
+// Ctrl+V 后台读取剪贴板时，记录发起请求的弹窗目标，结果只回填到同源弹窗
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteTarget {
+    Add,
+    Import,
+    RunDir,
+}
+
+// 等待后台注册表写入结果的切换上下文
+struct PendingTokenSwitch {
+    request_id: u64,
+    name: String,
+    key: String,
+    region: Region,
+    // `Some` 表示来自「择优切换」，成功后展示择优 toast 而非普通切换 toast
+    best_credits: Option<f64>,
+}
 
 // 后台异步任务向 TUI 主事件循环发送的更新消息
 #[derive(Debug)]
@@ -75,6 +94,21 @@ pub(super) enum TuiMessage {
     DirPicked {
         request_id: u64,
         result: Result<Option<PathBuf>, String>,
+    },
+    ClipboardLoaded {
+        target: PasteTarget,
+        text: Option<String>,
+    },
+    ImportTemplateSaved {
+        result: std::io::Result<std::path::PathBuf>,
+    },
+    TokenSwitched {
+        request_id: u64,
+        result: std::result::Result<(), String>,
+    },
+    TokenCleared {
+        request_id: u64,
+        result: std::result::Result<bool, String>,
     },
 }
 
@@ -165,6 +199,9 @@ pub(super) struct TuiApp {
     pub(super) hotkeys: String,
     pub(super) dir_request_id: u64,
     import_request_id: u64,
+    token_request_id: u64,
+    pending_switch: Option<PendingTokenSwitch>,
+    pending_clear: Option<(u64, Region)>,
     client: QoderClient,
     pub(super) proxy_revision: u64,
     proxy_changed: watch::Sender<()>,
@@ -255,6 +292,9 @@ impl TuiApp {
             hotkeys,
             dir_request_id: 0,
             import_request_id: 0,
+            token_request_id: 0,
+            pending_switch: None,
+            pending_clear: None,
             client,
             proxy_revision: 0,
             proxy_changed: watch::Sender::new(()),
@@ -812,31 +852,71 @@ impl TuiApp {
         true
     }
 
-    // 按账号所属区域切换对应的全局 User 级 PAT 并刷新列表激活指示
-    fn switch_to_account(&mut self, name: &str, key: &str, region: Region) -> bool {
-        match write_user_persistent_token_for(region, key) {
+    // 按账号所属区域把全局 User 级 PAT 写入交给后台任务（注册表写入 + 广播会阻塞 UI），
+    // 完成后经 TokenSwitched 消息回主线程更新激活指示与 toast。
+    fn switch_to_account(&mut self, name: &str, key: &str, region: Region, best_credits: Option<f64>) {
+        self.token_request_id += 1;
+        let request_id = self.token_request_id;
+        self.pending_switch = Some(PendingTokenSwitch {
+            request_id,
+            name: name.to_string(),
+            key: key.to_string(),
+            region,
+            best_credits,
+        });
+        let token = key.to_string();
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = write_user_persistent_token_for(region, &token)
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(TuiMessage::TokenSwitched { request_id, result });
+        });
+    }
+
+    pub(super) fn apply_token_switched(&mut self, request_id: u64, result: Result<(), String>) -> bool {
+        if self.pending_switch.as_ref().map(|p| p.request_id) != Some(request_id) {
+            return false;
+        }
+        let Some(pending) = self.pending_switch.take() else {
+            return false;
+        };
+        match result {
             Ok(()) => {
                 notify_env_change_in_background();
-                self.user_token_edits[usize::from(region == Region::China)] = true;
+                self.user_token_edits[usize::from(pending.region == Region::China)] = true;
                 self.user_tokens
-                    .set_for_region(region, Some(key.to_string()));
+                    .set_for_region(pending.region, Some(pending.key.clone()));
                 self.update_active_flags();
-                let has_override = self
-                    .process_tokens
-                    .for_region(region)
-                    .is_some_and(|p| p != key);
-                self.set_toast(
-                    self.lang
-                        .toast_switched(name, region.env_token_key(), has_override),
-                    false,
-                );
-                true
+                match pending.best_credits {
+                    Some(rem) => self.set_toast(
+                        self.lang.toast_switched_best(
+                            &pending.name,
+                            pending.region.env_token_key(),
+                            &format_credits(rem),
+                        ),
+                        false,
+                    ),
+                    None => {
+                        let has_override = self
+                            .process_tokens
+                            .for_region(pending.region)
+                            .is_some_and(|p| p != pending.key);
+                        self.set_toast(
+                            self.lang.toast_switched(
+                                &pending.name,
+                                pending.region.env_token_key(),
+                                has_override,
+                            ),
+                            false,
+                        );
+                    }
+                }
             }
             Err(e) => {
                 self.set_toast(format!("Failed to switch key: {e}"), true);
-                false
             }
         }
+        true
     }
 
     // 尝试切换到指定账号；若区域尚未探测完成则阻止盲写并触发该账号刷新。
@@ -850,6 +930,7 @@ impl TuiApp {
             &account.name,
             &account.key,
             account.effective_region(),
+            None,
         );
     }
 
@@ -872,16 +953,7 @@ impl TuiApp {
         });
         match best {
             Some((name, key, region, rem)) => {
-                if self.switch_to_account(&name, &key, region) {
-                    self.set_toast(
-                        self.lang.toast_switched_best(
-                            &name,
-                            region.env_token_key(),
-                            &format_credits(rem),
-                        ),
-                        false,
-                    );
-                }
+                self.switch_to_account(&name, &key, region, Some(rem));
             }
             None => {
                 self.set_toast(self.lang.toast_no_best(self.active_tab.as_region()), true);
@@ -889,10 +961,29 @@ impl TuiApp {
         }
     }
 
-    // 清除当前页签对应区域的 User 级 PAT，恢复回退到本地浏览器登录认证
+    // 清除当前页签对应区域的 User 级 PAT：删除注册表值放入后台任务，完成后经 TokenCleared 回主线程。
     pub(super) fn clear_current_region(&mut self) {
         let region = self.active_tab.as_region();
-        match delete_user_persistent_token_for(RegionScope::from_region(region)) {
+        self.token_request_id += 1;
+        let request_id = self.token_request_id;
+        self.pending_clear = Some((request_id, region));
+        let scope = RegionScope::from_region(region);
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result =
+                delete_user_persistent_token_for(scope).map_err(|err| format!("{err:#}"));
+            let _ = tx.send(TuiMessage::TokenCleared { request_id, result });
+        });
+    }
+
+    pub(super) fn apply_token_cleared(&mut self, request_id: u64, result: Result<bool, String>) -> bool {
+        if self.pending_clear.as_ref().map(|(id, _)| *id) != Some(request_id) {
+            return false;
+        }
+        let Some((_, region)) = self.pending_clear.take() else {
+            return false;
+        };
+        match result {
             Ok(notify) => {
                 if notify {
                     notify_env_change_in_background();
@@ -906,6 +997,38 @@ impl TuiApp {
                 self.set_toast(format!("Failed to clear env token: {e}"), true);
             }
         }
+        true
+    }
+
+    // 在事件线程外读取系统剪贴板，结果经 ClipboardLoaded 消息回填对应弹窗
+    pub(super) fn request_clipboard_paste(&mut self, target: PasteTarget) {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let text = read_clipboard_text();
+            let _ = tx.send(TuiMessage::ClipboardLoaded { target, text });
+        });
+    }
+
+    // 剪贴板结果只回填到发起请求的同类型弹窗；弹窗已切换或关闭时静默丢弃
+    pub(super) fn apply_clipboard_paste(&mut self, target: PasteTarget, text: Option<String>) -> bool {
+        let Some(text) = text else {
+            return false;
+        };
+        let same_modal = matches!(
+            (target, &self.modal),
+            (PasteTarget::Add, Modal::Add(_))
+                | (PasteTarget::Import, Modal::Import(_))
+                | (PasteTarget::RunDir, Modal::RunDir(_))
+        );
+        if !same_modal {
+            return false;
+        }
+        match target {
+            PasteTarget::Add => self.handle_add_modal_paste(&text),
+            PasteTarget::Import => self.handle_import_paste(&text),
+            PasteTarget::RunDir => self.handle_run_dir_modal_paste(&text),
+        }
+        true
     }
 
     // 循环切换排序方式并保持两个页签当前高亮账号不变
@@ -1137,6 +1260,49 @@ mod tests {
         assert!(state.accepts_input());
         assert!(messages.try_recv().is_err());
         assert!(app.config.accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clipboard_result_lands_only_in_the_modal_that_requested_it() {
+        let (mut app, _) = test_app(vec![]);
+        app.modal = Modal::Add(AddModalState::default());
+        // 空剪贴板与跨弹窗的迟到结果都被丢弃
+        assert!(!app.apply_clipboard_paste(PasteTarget::Add, None));
+        assert!(!app.apply_clipboard_paste(PasteTarget::Import, Some("stale".into())));
+        assert!(app.apply_clipboard_paste(PasteTarget::Add, Some(" pt-ab\r\n".into())));
+        let Modal::Add(state) = &app.modal else {
+            panic!("expected add dialog")
+        };
+        assert_eq!(state.name, "pt-ab");
+
+        // 弹窗关闭后迟到结果不再注入主界面
+        app.modal = Modal::None;
+        assert!(!app.apply_clipboard_paste(PasteTarget::Add, Some("late".into())));
+    }
+
+    #[tokio::test]
+    async fn obsolete_token_write_results_cannot_replace_pending_state() {
+        let (mut app, _) = test_app(vec![]);
+        // 无等待中的请求时直接忽略
+        assert!(!app.apply_token_switched(1, Ok(())));
+        assert!(!app.apply_token_cleared(1, Ok(true)));
+
+        app.token_request_id = 2;
+        app.pending_switch = Some(PendingTokenSwitch {
+            request_id: 2,
+            name: "old".into(),
+            key: "synthetic-old".into(),
+            region: Region::Global,
+            best_credits: None,
+        });
+        // 过期 id 的结果被丢弃且不打扰当前等待项
+        assert!(!app.apply_token_switched(1, Err("stale failure".into())));
+        assert!(app.pending_switch.is_some());
+        assert!(app.toast.is_none());
+
+        app.pending_clear = Some((3, Region::China));
+        assert!(!app.apply_token_cleared(2, Ok(true)));
+        assert!(app.pending_clear.is_some());
     }
 
     #[tokio::test]

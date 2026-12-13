@@ -338,6 +338,18 @@ async fn run_frames(
                 TuiMessage::DirPicked { request_id, result } => {
                     dirty |= app.apply_picked_dir(request_id, result);
                 }
+                TuiMessage::ClipboardLoaded { target, text } => {
+                    dirty |= app.apply_clipboard_paste(target, text);
+                }
+                TuiMessage::ImportTemplateSaved { result } => {
+                    dirty |= app.apply_import_template_saved(result);
+                }
+                TuiMessage::TokenSwitched { request_id, result } => {
+                    dirty |= app.apply_token_switched(request_id, result);
+                }
+                TuiMessage::TokenCleared { request_id, result } => {
+                    dirty |= app.apply_token_cleared(request_id, result);
+                }
             }
         }
         dirty |= app.finish_data_batch();

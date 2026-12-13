@@ -18,9 +18,9 @@ use crate::runner::{
     default_launch_dir, list_subdirectories, pick_directory_native, validate_working_dir,
 };
 
-use super::paste::{read_clipboard_text, sanitize_pasted_path};
+use super::paste::sanitize_pasted_path;
 use super::render::display_width;
-use super::state::{Modal, RegionTab, TuiApp, TuiMessage};
+use super::state::{Modal, PasteTarget, RegionTab, TuiApp, TuiMessage};
 use super::theme::{centered_rect_clamped, Theme};
 use super::TuiExitAction;
 
@@ -358,9 +358,7 @@ impl TuiApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('v' | 'V') => {
-                    if let Some(text) = read_clipboard_text() {
-                        self.handle_run_dir_modal_paste(&text);
-                    }
+                    self.request_clipboard_paste(PasteTarget::RunDir);
                 }
                 KeyCode::Char('o' | 'O') if !state.loading => self.spawn_native_dir_picker(),
                 KeyCode::Char('u' | 'U') if state.focus == RunDirFocus::Input => {
