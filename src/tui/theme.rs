@@ -266,9 +266,10 @@ impl Theme {
         let style = if self.is_no_color() {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else if primary {
+            // 实心强调键帽：白色文字配区域强调色底，避免同色系文字压同色底（如国内版紫字压深紫胶囊）导致的低对比
             Style::default()
-                .fg(self.region_accent(tab))
-                .bg(self.region_pill_bg(tab))
+                .fg(self.text_primary)
+                .bg(self.region_accent(tab))
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
@@ -408,9 +409,23 @@ mod tests {
     }
 
     #[test]
+    fn primary_kbd_uses_contrast_fill_not_hue_on_hue() {
+        for mode in [ColorMode::TrueColor, ColorMode::Indexed256, ColorMode::Ansi16] {
+            let theme = Theme::from_mode(mode);
+            for tab in [RegionTab::Global, RegionTab::China] {
+                let span = theme.kbd_span("y", true, tab);
+                // 实心强调键帽：白色文字配区域强调色底
+                assert_eq!(span.style.fg, Some(theme.text_primary));
+                assert_eq!(span.style.bg, Some(theme.region_accent(tab)));
+                // 前景与背景不能相同，否则字母不可见
+                assert_ne!(span.style.fg, span.style.bg);
+            }
+        }
+    }
+
+    #[test]
     fn smooth_bar_spans_handles_boundaries_and_non_finite() {
         let theme = Theme::from_mode(ColorMode::TrueColor);
-
         let empty = theme.smooth_bar_spans(0.0, 8);
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].content, "────────");
