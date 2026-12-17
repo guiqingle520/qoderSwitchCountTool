@@ -25,7 +25,7 @@ use super::modal_help::render_help_modal;
 use super::modal_import::render_import_modal;
 use super::modal_run_dir::render_run_dir_modal;
 use super::state::{Modal, RegionTab, TuiApp, UpdateFocus};
-use super::theme::{centered_rect_clamped, Theme};
+use super::theme::{centered_rect_clamped, ColorMode, Theme};
 use super::SPINNER_FRAMES;
 
 /// 宽屏左右分栏断点的最小终端列数。
@@ -595,8 +595,9 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
 
     let rows = app.tab_indices(active_tab)[window]
         .iter()
-        .map(|&idx| &app.snapshots[idx])
-        .map(|snap| {
+        .enumerate()
+        .map(|(row, &idx)| {
+            let snap = &app.snapshots[idx];
             let active_eff = snap.is_active_effective(&app.process_tokens);
             let (st, st_color) = match &snap.state {
                 FetchState::Loading => (spinner_ch, theme.info),
@@ -643,17 +644,28 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                 _ => {
                     if let Some(q) = &snap.account.cached_quota {
                         if let Some(plan) = &q.plan {
+                            // ANSI 16 色的选中背景为深灰，额度数字用黑色以保持对比。
+                            let (remaining_style, total_style) =
+                                if selected == Some(row) && theme.mode == ColorMode::Ansi16 {
+                                    let style = Style::default().fg(Color::Black);
+                                    (style, style)
+                                } else {
+                                    (
+                                        Style::default()
+                                            .fg(theme.quota_color(plan.percentage))
+                                            .add_modifier(Modifier::BOLD),
+                                        Style::default().fg(theme.text_primary),
+                                    )
+                                };
                             let mut spans = theme.smooth_bar_spans(plan.percentage, 8);
                             spans.push(Span::raw(" "));
                             spans.push(Span::styled(
                                 format_credits(plan.remaining),
-                                Style::default()
-                                    .fg(theme.quota_color(plan.percentage))
-                                    .add_modifier(Modifier::BOLD),
+                                remaining_style,
                             ));
                             spans.push(Span::styled(
                                 format!("/{}", format_credits(plan.total)),
-                                Style::default().fg(theme.text_muted),
+                                total_style,
                             ));
                             Line::from(spans)
                         } else {
@@ -924,7 +936,7 @@ fn render_inspector_wide(f: &mut Frame, area: Rect, app: &TuiApp) {
             ),
             Span::styled(
                 format!("  / {}", format_credits(q.total_capacity())),
-                Style::default().fg(theme.text_muted),
+                Style::default().fg(theme.text_primary),
             ),
         ]));
         if let Some(plan) = &q.plan {
@@ -1643,6 +1655,72 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[tokio::test]
+    async fn ansi_quota_values_remain_readable_when_selection_moves() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = build_rich_test_app(Language::Zh);
+        let theme = Theme::from_mode(ColorMode::Ansi16);
+        app.theme = theme;
+        let tab = RegionTab::Global;
+        let quota_row = app
+            .tab_indices(tab)
+            .iter()
+            .position(|&idx| app.snapshots[idx].account.name == "work-main")
+            .unwrap();
+        let quota_index = app.tab_indices(tab)[quota_row];
+        let plan = app.snapshots[quota_index]
+            .account
+            .cached_quota
+            .as_mut()
+            .and_then(|quota| quota.plan.as_mut())
+            .unwrap();
+        plan.remaining = 0.0;
+        plan.used = plan.total;
+        plan.percentage = 100.0;
+
+        for (width, show_identity) in [(82, true), (56, false)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+            app.table_state_for_mut(tab).select(Some(quota_row));
+            for is_selected in [true, false, true] {
+                terminal
+                    .draw(|frame| {
+                        let area = frame.area();
+                        render_table(frame, area, &mut app, show_identity);
+                    })
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let row = buffer
+                    .content
+                    .chunks_exact(usize::from(width))
+                    .find(|cells| {
+                        cells
+                            .iter()
+                            .map(|cell| cell.symbol())
+                            .collect::<String>()
+                            .contains("work-main")
+                    })
+                    .unwrap();
+                let quota = row
+                    .windows(7)
+                    .find(|cells| {
+                        cells.iter().map(|cell| cell.symbol()).collect::<String>() == "0/3,000"
+                    })
+                    .expect("the same remaining and total must fit regardless of selection");
+                if is_selected {
+                    assert!(quota
+                        .iter()
+                        .all(|cell| cell.fg == Color::Black && cell.bg == theme.bg_selected));
+                } else {
+                    assert_eq!(quota[0].fg, theme.err);
+                    assert!(quota[1..].iter().all(|cell| cell.fg == theme.text_primary));
+                }
+                app.move_selection(-1);
+            }
+        }
     }
 
     #[tokio::test]
