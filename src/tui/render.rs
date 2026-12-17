@@ -58,6 +58,7 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut TuiApp) {
         Modal::RunDir(state) => render_run_dir_modal(f, area, state, app.lang, app.theme),
         Modal::Help => render_help_modal(f, area, app),
     }
+    app.theme.apply_legacy_console_glyphs(f.buffer_mut());
 }
 
 // 解析单区域顶栏简短激活状态：返回 `(展示名称, 状态标签, 是否已启用Token, 是否进程覆盖)`
@@ -598,6 +599,7 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
         .enumerate()
         .map(|(row, &idx)| {
             let snap = &app.snapshots[idx];
+            let is_selected = selected == Some(row);
             let active_eff = snap.is_active_effective(&app.process_tokens);
             let (st, st_color) = match &snap.state {
                 FetchState::Loading => (spinner_ch, theme.info),
@@ -644,19 +646,8 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                 _ => {
                     if let Some(q) = &snap.account.cached_quota {
                         if let Some(plan) = &q.plan {
-                            // ANSI 16 色的选中背景为深灰，额度数字用黑色以保持对比。
                             let (remaining_style, total_style) =
-                                if selected == Some(row) && theme.mode == ColorMode::Ansi16 {
-                                    let style = Style::default().fg(Color::Black);
-                                    (style, style)
-                                } else {
-                                    (
-                                        Style::default()
-                                            .fg(theme.quota_color(plan.percentage))
-                                            .add_modifier(Modifier::BOLD),
-                                        Style::default().fg(theme.text_primary),
-                                    )
-                                };
+                                theme.table_quota_styles(plan.percentage, is_selected);
                             let mut spans = theme.smooth_bar_spans(plan.percentage, 8);
                             spans.push(Span::raw(" "));
                             spans.push(Span::styled(
@@ -669,13 +660,20 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                             ));
                             Line::from(spans)
                         } else {
+                            let rem_style = if is_selected && theme.mode == ColorMode::Ansi16 {
+                                Style::default()
+                                    .fg(Color::LightGreen)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(theme.ok)
+                            };
                             Line::from(Span::styled(
                                 format!(
                                     "{} {}",
                                     format_credits(q.total_remaining()),
                                     lang.rem_short()
                                 ),
-                                Style::default().fg(theme.ok),
+                                rem_style,
                             ))
                         }
                     } else if snap.state == FetchState::Loading {
@@ -699,7 +697,7 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                     .add_modifier(Modifier::BOLD),
             );
 
-            if show_identity {
+            let table_row = if show_identity {
                 let identity = snap
                     .account
                     .cached_profile
@@ -717,6 +715,11 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                 ])
             } else {
                 Row::new([st_cell, name_cell, Cell::from(plan_line), extra_cell])
+            };
+            if is_selected {
+                table_row.style(theme.selected_row_style())
+            } else {
+                table_row
             }
         });
 
@@ -737,10 +740,10 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
         ]
     };
 
+    // 通过 Row::style 渲染选中行底色/反色，避免 Table::row_highlight_style 覆盖单元格自身的背景色（如 ANSI 16 色危急额度底色）。
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
-        .row_highlight_style(theme.selected_row_style())
         .highlight_symbol(Line::from(Span::styled(
             "▎",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
@@ -1672,54 +1675,247 @@ mod tests {
             .position(|&idx| app.snapshots[idx].account.name == "work-main")
             .unwrap();
         let quota_index = app.tab_indices(tab)[quota_row];
-        let plan = app.snapshots[quota_index]
-            .account
-            .cached_quota
-            .as_mut()
-            .and_then(|quota| quota.plan.as_mut())
-            .unwrap();
-        plan.remaining = 0.0;
-        plan.used = plan.total;
-        plan.percentage = 100.0;
 
-        for (width, show_identity) in [(82, true), (56, false)] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
-            app.table_state_for_mut(tab).select(Some(quota_row));
-            for is_selected in [true, false, true] {
-                terminal
-                    .draw(|frame| {
-                        let area = frame.area();
-                        render_table(frame, area, &mut app, show_identity);
-                    })
+        for (
+            remaining,
+            pct,
+            expected,
+            rem_len,
+            expected_sel_fg,
+            expected_sel_bg,
+            expected_unsel_fg,
+        ) in [
+            (
+                1_277.0,
+                57.0,
+                "1,277/3,000",
+                5usize,
+                Color::LightGreen,
+                theme.bg_selected,
+                theme.ok,
+            ),
+            (
+                307.0,
+                90.0,
+                "307/3,000",
+                3usize,
+                Color::LightYellow,
+                theme.bg_selected,
+                theme.warn,
+            ),
+            (
+                0.0,
+                100.0,
+                "0/3,000",
+                1usize,
+                Color::White,
+                Color::Red,
+                theme.err,
+            ),
+        ] {
+            {
+                let plan = app.snapshots[quota_index]
+                    .account
+                    .cached_quota
+                    .as_mut()
+                    .and_then(|quota| quota.plan.as_mut())
                     .unwrap();
-                let buffer = terminal.backend().buffer();
-                let row = buffer
-                    .content
-                    .chunks_exact(usize::from(width))
-                    .find(|cells| {
-                        cells
-                            .iter()
-                            .map(|cell| cell.symbol())
-                            .collect::<String>()
-                            .contains("work-main")
-                    })
-                    .unwrap();
-                let quota = row
-                    .windows(7)
-                    .find(|cells| {
-                        cells.iter().map(|cell| cell.symbol()).collect::<String>() == "0/3,000"
-                    })
-                    .expect("the same remaining and total must fit regardless of selection");
-                if is_selected {
-                    assert!(quota
-                        .iter()
-                        .all(|cell| cell.fg == Color::Black && cell.bg == theme.bg_selected));
-                } else {
-                    assert_eq!(quota[0].fg, theme.err);
-                    assert!(quota[1..].iter().all(|cell| cell.fg == theme.text_primary));
-                }
-                app.move_selection(-1);
+                plan.remaining = remaining;
+                plan.used = plan.total - remaining;
+                plan.percentage = pct;
             }
+
+            for (width, show_identity) in [(82, true), (64, false)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+                app.table_state_for_mut(tab).select(Some(quota_row));
+                for is_selected in [true, false, true] {
+                    terminal
+                        .draw(|frame| {
+                            let area = frame.area();
+                            render_table(frame, area, &mut app, show_identity);
+                        })
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let row = buffer
+                        .content
+                        .chunks_exact(usize::from(width))
+                        .find(|cells| {
+                            cells
+                                .iter()
+                                .map(|cell| cell.symbol())
+                                .collect::<String>()
+                                .contains("work-main")
+                        })
+                        .unwrap();
+                    let quota = row
+                        .windows(expected.len())
+                        .find(|cells| {
+                            cells.iter().map(|cell| cell.symbol()).collect::<String>() == expected
+                        })
+                        .expect("the same remaining and total must fit regardless of selection");
+                    let rem_cells = &quota[..rem_len];
+                    let total_cells = &quota[rem_len..];
+                    if is_selected {
+                        assert!(rem_cells.iter().all(|cell| {
+                            cell.fg == expected_sel_fg
+                                && cell.bg == expected_sel_bg
+                                && cell.modifier.contains(Modifier::BOLD)
+                        }));
+                        assert!(total_cells
+                            .iter()
+                            .all(|cell| cell.fg == Color::Black && cell.bg == theme.bg_selected));
+                        assert_ne!(
+                            (rem_cells[0].fg, rem_cells[0].bg),
+                            (total_cells[0].fg, total_cells[0].bg)
+                        );
+                        let name_cells = row
+                            .windows(9)
+                            .find(|cells| {
+                                cells.iter().map(|cell| cell.symbol()).collect::<String>()
+                                    == "work-main"
+                            })
+                            .unwrap();
+                        assert!(name_cells
+                            .iter()
+                            .all(|cell| cell.bg == theme.bg_selected));
+                    } else {
+                        assert!(rem_cells
+                            .iter()
+                            .all(|cell| cell.fg == expected_unsel_fg && cell.bg == theme.bg_canvas));
+                        assert!(total_cells
+                            .iter()
+                            .all(|cell| cell.fg == theme.text_primary && cell.bg == theme.bg_canvas));
+                    }
+                    app.move_selection(-1);
+                }
+            }
+        }
+
+        app.theme = Theme::from_mode(ColorMode::NoColor);
+        let mut terminal = Terminal::new(TestBackend::new(82, 8)).unwrap();
+        app.table_state_for_mut(tab).select(Some(quota_row));
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_table(frame, area, &mut app, true);
+            })
+            .unwrap();
+        let row = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks_exact(82)
+            .find(|cells| {
+                cells
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .contains("work-main")
+            })
+            .unwrap();
+        let name_cells = row
+            .windows(9)
+            .find(|cells| {
+                cells.iter().map(|cell| cell.symbol()).collect::<String>() == "work-main"
+            })
+            .unwrap();
+        assert!(name_cells
+            .iter()
+            .all(|cell| cell.modifier.contains(Modifier::REVERSED)));
+        let quota_cells = row
+            .windows(7)
+            .find(|cells| {
+                cells.iter().map(|cell| cell.symbol()).collect::<String>() == "0/3,000"
+            })
+            .unwrap();
+        assert!(quota_cells
+            .iter()
+            .all(|cell| cell.modifier.contains(Modifier::REVERSED)));
+    }
+
+    #[tokio::test]
+    async fn ansi_updates_keep_quota_and_inspector_text_aligned() {
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::Buffer;
+        use ratatui::Terminal;
+
+        let mut app = build_rich_test_app(Language::Zh);
+        app.theme = Theme::from_mode(ColorMode::Ansi16);
+
+        const WIDTH: u16 = 132;
+        const HEIGHT: u16 = 30;
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        let mut previous = Buffer::empty(Rect::new(0, 0, WIDTH, HEIGHT));
+        let mut screen = [[' '; WIDTH as usize]; HEIGHT as usize];
+
+        for (remaining, expected, active, status_end) in [
+            (2_103.0, "2,103/3,000", true, "已同步"),
+            (1_571.0, "1,571/3,000", false, "未激活"),
+            (51.0, "51/3,000", true, "已同步"),
+        ] {
+            let snapshot = app
+                .snapshots
+                .iter_mut()
+                .find(|snap| snap.account.name == "work-main")
+                .unwrap();
+            snapshot.is_active_user = active;
+            snapshot.is_active_process = active;
+            app.process_tokens.global = active.then(|| snapshot.account.key.clone());
+            let plan = snapshot
+                .account
+                .cached_quota
+                .as_mut()
+                .and_then(|quota| quota.plan.as_mut())
+                .unwrap();
+            plan.remaining = remaining;
+            plan.used = plan.total - remaining;
+            plan.percentage = plan.used / plan.total * 100.0;
+
+            terminal.draw(|frame| render_ui(frame, &mut app)).unwrap();
+            let current = terminal.backend().buffer();
+            let mut last = None;
+            let mut column = 0;
+            for (x, y, cell) in previous.diff(current) {
+                // Crossterm skips MoveTo for adjacent cells. Simulate a console font
+                // that renders decorative glyphs such as ● as two columns.
+                if last != x.checked_sub(1).map(|left| (left, y)) || x == 0 {
+                    column = usize::from(x);
+                }
+                last = Some((x, y));
+                let symbol = cell.symbol();
+                let rendered_width = match symbol {
+                    "●" | "·" | "▎" | "━" | "─" => 2,
+                    _ => display_width(symbol).max(1),
+                };
+                let row = &mut screen[usize::from(y)];
+                if let Some(target) = row.get_mut(column) {
+                    *target = symbol.chars().next().unwrap_or(' ');
+                    row[column + 1..(column + rendered_width).min(usize::from(WIDTH))]
+                        .fill(' ');
+                }
+                column += rendered_width;
+            }
+            let intended_rows: Vec<String> = current.content
+                .chunks_exact(usize::from(WIDTH))
+                .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            let status_cells: String = status_end.chars().flat_map(|ch| [ch, ' ']).collect();
+            for text in [expected, status_cells.as_str()] {
+                let (row, intended) = intended_rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, line)| line.contains(text))
+                    .unwrap_or_else(|| panic!("{text:?} missing from rendered frame"));
+                let start = intended[..intended.find(text).unwrap()].chars().count();
+                // Compare the adjacent cells too, as the console can leave stale characters.
+                let range = start - 1..start + text.chars().count() + 1;
+                let actual: String = screen[row][range.clone()].iter().collect();
+                let expected: String = intended.chars().skip(range.start).take(range.len()).collect();
+                assert_eq!(actual, expected, "overlapping text in row {row}");
+            }
+            previous.clone_from(current);
+            app.cycle_sort();
+            app.finish_data_batch();
         }
     }
 
