@@ -3,6 +3,7 @@
 //! 统一定义「现代克制仪表盘」语义色板、终端 TrueColor / 256 色 / ANSI 16 色 / NO_COLOR 降级策略，
 //! 以及通用圆角面板、模态弹窗、精细进度条、键帽和宽窄屏居中布局计算。
 
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -189,6 +190,36 @@ impl Theme {
         self.mode == ColorMode::NoColor
     }
 
+    /// 在计算帧差异之前替换装饰符号，避免旧控制台按字体改变字符宽度。
+    pub(super) fn apply_legacy_console_glyphs(self, buffer: &mut Buffer) {
+        if self.mode != ColorMode::Ansi16 {
+            return;
+        }
+        for cell in &mut buffer.content {
+            let ascii = match cell.symbol() {
+                "●" | "◆" | "•" => "*",
+                "○" | "◇" => "o",
+                "◉" | "✓" | "✔" => "+",
+                "◐" | "⚠" => "!",
+                "✕" | "✗" => "x",
+                "·" | "…" => ".",
+                "↑" | "▲" => "^",
+                "↓" | "▼" => "v",
+                "←" | "‹" => "<",
+                "→" | "›" | "▎" => ">",
+                "─" | "⠸" | "⠴" => "-",
+                "━" => "=",
+                "│" | "⠋" | "⠙" | "⠏" => "|",
+                "⠹" | "⠦" => "/",
+                "⠼" | "⠧" | "⠇" => "\\",
+                "╭" | "╮" | "╰" | "╯" | "┌" | "┐" | "└" | "┘" => "+",
+                "█" | "▐" | "▌" => "#",
+                _ => continue,
+            };
+            cell.set_symbol(ascii);
+        }
+    }
+
     pub(super) fn region_accent(self, tab: RegionTab) -> Color {
         match tab {
             RegionTab::Global => self.accent_global,
@@ -210,6 +241,35 @@ impl Theme {
             self.warn
         } else {
             self.ok
+        }
+    }
+
+    /// 返回表格套餐额度「剩余 / 总额」样式；ANSI 16 色选中行在深灰底上保留状态语义并区分两者颜色。
+    pub(super) fn table_quota_styles(self, pct: f64, is_selected: bool) -> (Style, Style) {
+        if is_selected && self.mode == ColorMode::Ansi16 {
+            let remaining = if pct >= 95.0 {
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD)
+            } else if pct >= 80.0 {
+                Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let total = Style::default().fg(Color::Black);
+            (remaining, total)
+        } else {
+            (
+                Style::default()
+                    .fg(self.quota_color(pct))
+                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(self.text_primary),
+            )
         }
     }
 
@@ -450,5 +510,50 @@ mod tests {
 
         let neg = theme.smooth_bar_spans(-25.0, 6);
         assert_eq!(neg[0].content, "──────");
+    }
+
+    #[test]
+    fn table_quota_styles_distinguishes_remaining_and_total_on_ansi_selection() {
+        let ansi = Theme::from_mode(ColorMode::Ansi16);
+
+        let (ok_rem, ok_tot) = ansi.table_quota_styles(45.0, true);
+        assert_eq!(ok_rem.fg, Some(Color::LightGreen));
+        assert!(ok_rem.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(ok_tot.fg, Some(Color::Black));
+        assert_ne!(ok_rem, ok_tot);
+
+        let (warn_rem, warn_tot) = ansi.table_quota_styles(85.0, true);
+        assert_eq!(warn_rem.fg, Some(Color::LightYellow));
+        assert!(warn_rem.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(warn_tot.fg, Some(Color::Black));
+        assert_ne!(warn_rem, warn_tot);
+
+        let (err_rem, err_tot) = ansi.table_quota_styles(100.0, true);
+        assert_eq!(err_rem.fg, Some(Color::White));
+        assert_eq!(err_rem.bg, Some(Color::Red));
+        assert!(err_rem.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(err_tot.fg, Some(Color::Black));
+        assert_eq!(err_tot.bg, None);
+        assert_ne!(err_rem, err_tot);
+
+        for (mode, is_selected) in [
+            (ColorMode::Ansi16, false),
+            (ColorMode::TrueColor, true),
+            (ColorMode::TrueColor, false),
+            (ColorMode::Indexed256, true),
+            (ColorMode::Indexed256, false),
+        ] {
+            let theme = Theme::from_mode(mode);
+            for pct in [45.0, 85.0, 100.0] {
+                let (rem, tot) = theme.table_quota_styles(pct, is_selected);
+                assert_eq!(
+                    rem,
+                    Style::default()
+                        .fg(theme.quota_color(pct))
+                        .add_modifier(Modifier::BOLD)
+                );
+                assert_eq!(tot, Style::default().fg(theme.text_primary));
+            }
+        }
     }
 }
