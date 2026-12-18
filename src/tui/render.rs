@@ -35,18 +35,26 @@ const COMPACT_ID_MIN_WIDTH: u16 = 92;
 // 渲染整体三段式布局（双行无框顶栏 / 宽窄屏自适应工作区 / 反馈与键帽底栏），并在最上层叠加激活中的弹窗
 pub(super) fn render_ui(f: &mut Frame, app: &mut TuiApp) {
     let area = f.area();
+    let shortcut_lines = footer_shortcut_lines(area.width, app);
+    let header_height = 3;
+    let min_workspace_height = 6;
+    let feedback_height = 1;
+    let available_shortcut_rows = area
+        .height
+        .saturating_sub(header_height + min_workspace_height + feedback_height);
+    let shortcut_rows = (shortcut_lines.len() as u16).min(available_shortcut_rows.max(1));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(2),
+            Constraint::Length(header_height),
+            Constraint::Min(min_workspace_height),
+            Constraint::Length(feedback_height + shortcut_rows),
         ])
         .split(area);
 
     render_top_bar(f, chunks[0], app);
     render_workspace(f, chunks[1], app);
-    render_footer(f, chunks[2], app);
+    render_footer(f, chunks[2], app, shortcut_lines);
 
     match &app.modal {
         Modal::None => {}
@@ -187,6 +195,10 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
                 .fg(theme.text_primary)
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::styled(
+            format!(" v{CURRENT_VERSION}"),
+            Style::default().fg(theme.text_secondary),
+        ),
         Span::raw("  "),
     ];
     left_spans.extend(build_tab_spans(1, RegionTab::Global));
@@ -254,8 +266,10 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
         right_spans.push(lang_span);
         right_spans.push(Span::raw("  "));
     }
-    right_spans.extend(sync_spans);
-    right_spans.push(Span::raw(" "));
+    if left_w + sync_w + 2 <= avail_w {
+        right_spans.extend(sync_spans);
+        right_spans.push(Span::raw(" "));
+    }
 
     let right_w = line_width(&right_spans).min(avail_w) as u16;
     let top_cols = Layout::default()
@@ -1252,15 +1266,10 @@ fn truncate_to_display_width(s: &str, max_w: usize) -> String {
     out
 }
 
-// 渲染底栏两行内容：第一行为操作反馈 Toast（或上下文微提示），第二行为优先序列化的反色键帽栏（保证 `? 帮助` 与 `q 退出` 不被裁切）
-fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
+// 底栏先显示操作反馈或微提示，再按可用宽度显示快捷键。
+fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp, shortcut_lines: Vec<Line<'static>>) {
     let lang = app.lang;
     let theme = app.theme;
-    let tab = app.active_tab;
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(area);
 
     let max_toast_w = usize::from(area.width).saturating_sub(3);
     let toast_line = if let Some((msg, is_err, _)) = &app.toast {
@@ -1285,8 +1294,17 @@ fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
             Style::default().fg(theme.text_muted),
         ))
     };
-    f.render_widget(Paragraph::new(toast_line), chunks[0]);
+    let lines = std::iter::once(toast_line)
+        .chain(shortcut_lines)
+        .collect::<Vec<_>>();
+    f.render_widget(Paragraph::new(lines), area);
+}
 
+fn footer_shortcut_lines(width: u16, app: &TuiApp) -> Vec<Line<'static>> {
+    let lang = app.lang;
+    let theme = app.theme;
+    let tab = app.active_tab;
+    let width = usize::from(width);
     let right_spans = vec![
         theme.kbd_span("?", false, tab),
         Span::styled(
@@ -1300,11 +1318,11 @@ fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
         ),
     ];
     let right_w = line_width(&right_spans);
-    let avail_left = usize::from(area.width).saturating_sub(right_w + 1);
 
     let items = [
         ("Enter", lang.tui_key_switch(), true),
         ("x", lang.tui_key_run(), false),
+        ("s", lang.tui_key_sort(), false),
         ("l", lang.tui_key_language(), false),
         ("u", lang.tui_key_update(), false),
         ("c", lang.tui_key_clear(), false),
@@ -1314,38 +1332,44 @@ fn render_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
         ("r", lang.tui_key_refresh(), false),
         ("a", lang.tui_key_add(), false),
         ("d", lang.tui_key_del(), false),
-        ("s", lang.tui_key_sort(), false),
         ("Tab", lang.tui_key_tab(), false),
         ("↑↓", lang.tui_key_move(), false),
     ];
 
-    let mut left_spans = vec![Span::raw(" ")];
+    let mut lines = Vec::new();
+    let mut spans = vec![Span::raw(" ")];
     let mut used_w = 1usize;
+    let mut limit = width.saturating_sub(right_w);
     for (k, label, primary) in items {
-        let item_w = display_width(k) + 2 + 1 + display_width(label) + 2;
-        if used_w + item_w > avail_left {
-            break;
-        }
-        left_spans.push(theme.kbd_span(k, primary, tab));
-        left_spans.push(Span::styled(
+        let key = theme.kbd_span(k, primary, tab);
+        let label = Span::styled(
             format!(" {label}  "),
             Style::default().fg(theme.text_secondary),
-        ));
-        used_w += item_w;
+        );
+        let item_w = display_width(&key.content) + display_width(&label.content);
+        if used_w + item_w > limit && (lines.is_empty() || used_w > 1) {
+            if lines.is_empty() {
+                spans.push(Span::raw(" ".repeat(limit.saturating_sub(used_w))));
+                spans.extend(right_spans.iter().cloned());
+            }
+            lines.push(Line::from(spans));
+            spans = vec![Span::raw(" ")];
+            used_w = 1;
+            limit = width;
+        }
+        if used_w + item_w <= limit {
+            spans.extend([key, label]);
+            used_w += item_w;
+        }
     }
-
-    let footer_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Min(0),
-            Constraint::Length(right_w.min(usize::from(area.width)) as u16),
-        ])
-        .split(chunks[1]);
-    f.render_widget(Paragraph::new(Line::from(left_spans)), footer_cols[0]);
-    f.render_widget(
-        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
-        footer_cols[1],
-    );
+    if lines.is_empty() {
+        spans.push(Span::raw(" ".repeat(limit.saturating_sub(used_w))));
+        spans.extend(right_spans);
+    }
+    if spans.len() > 1 {
+        lines.push(Line::from(spans));
+    }
+    lines
 }
 
 // 计算水平按百分比、垂直固定高度的居中矩形区域，用于渲染模态弹窗（供现有单测验证）
@@ -1950,13 +1974,42 @@ mod tests {
             let tiny = render_to_string(&mut app, 56, 16);
             assert!(tiny.contains("work-main"), "tiny should still render table:\n{tiny}");
 
-            for screen in [&wide, &compact] {
-                let footer = screen.lines().last().unwrap();
-                assert!(footer.contains(&format!(" l  {}", lang.tui_key_language())));
-                assert!(footer.contains(&format!(" u  {}", lang.tui_key_update())));
-                assert!(footer.contains(&format!(" c  {}", lang.tui_key_clear())));
+            let standard = render_to_string(&mut app, 120, 30);
+            for (screen, width) in [(&wide, 132), (&standard, 120), (&compact, 88), (&tiny, 56)] {
+                let title = screen.lines().next().unwrap();
+                assert!(title.contains(&format!("qsw v{CURRENT_VERSION}")));
+
+                let shortcut_rows = footer_shortcut_lines(width, &app).len();
+                let footer = screen
+                    .lines()
+                    .rev()
+                    .take(shortcut_rows)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for (key, label) in [
+                    ("Enter", lang.tui_key_switch()),
+                    ("x", lang.tui_key_run()),
+                    ("s", lang.tui_key_sort()),
+                    ("l", lang.tui_key_language()),
+                    ("u", lang.tui_key_update()),
+                    ("c", lang.tui_key_clear()),
+                    ("p", lang.tui_key_proxy()),
+                    ("i", lang.tui_key_import()),
+                    ("b", lang.tui_key_best()),
+                    ("r", lang.tui_key_refresh()),
+                    ("a", lang.tui_key_add()),
+                    ("d", lang.tui_key_del()),
+                    ("Tab", lang.tui_key_tab()),
+                    ("↑↓", lang.tui_key_move()),
+                    ("?", lang.tui_key_help()),
+                    ("q", lang.tui_key_quit()),
+                ] {
+                    assert!(
+                        footer.contains(&format!(" {key}  {label}")),
+                        "missing {key} shortcut at width {width}:\n{screen}"
+                    );
+                }
             }
-            assert!(wide.lines().last().unwrap().contains(&format!(" i  {}", lang.tui_key_import())));
 
             let proxy_address = "http://user:secret@localhost:7890";
             app.config.settings.proxy = crate::proxy::ProxySettings {
