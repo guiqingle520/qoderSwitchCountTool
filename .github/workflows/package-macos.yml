@@ -13,6 +13,9 @@ jobs:
     name: Package macOS ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
+    concurrency:
+      group: qsw-build-${{ matrix.runner }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

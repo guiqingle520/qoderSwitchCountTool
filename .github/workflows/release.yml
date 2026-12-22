@@ -19,6 +19,9 @@ jobs:
     name: Build Windows x64
     runs-on: windows-2025
     timeout-minutes: 20
+    concurrency:
+      group: qsw-build-windows-2025
+      cancel-in-progress: false
     env:
       QSW_TARGET: x86_64-pc-windows-msvc
 
@@ -75,6 +78,9 @@ jobs:
     name: Build macOS (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    concurrency:
+      group: qsw-build-${{ matrix.runner }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
