@@ -182,13 +182,13 @@ impl Language {
     /// 返回当前语言下的排序方式显示标签。
     pub fn sort_label(self, sort: SortBy) -> &'static str {
         match (self, sort) {
-            (Language::Zh, SortBy::Remaining) => "剩余积分 ↓",
-            (Language::Zh, SortBy::Name) => "别名 ↑",
-            (Language::Zh, SortBy::Usage) => "使用率 ↑",
+            (Language::Zh, SortBy::Remaining) => "剩余降序",
+            (Language::Zh, SortBy::Name) => "别名升序",
+            (Language::Zh, SortBy::Usage) => "使用率升序",
             (Language::Zh, SortBy::Region) => "区域",
-            (Language::En, SortBy::Remaining) => "Remaining ↓",
-            (Language::En, SortBy::Name) => "Name ↑",
-            (Language::En, SortBy::Usage) => "Usage % ↑",
+            (Language::En, SortBy::Remaining) => "Rem desc",
+            (Language::En, SortBy::Name) => "Name A-Z",
+            (Language::En, SortBy::Usage) => "Usage asc",
             (Language::En, SortBy::Region) => "Region",
         }
     }
@@ -329,6 +329,13 @@ impl Language {
         match self {
             Language::Zh => "总剩余",
             Language::En => "Rem",
+        }
+    }
+
+    pub fn tui_used_short_label(self) -> &'static str {
+        match self {
+            Language::Zh => "总已用",
+            Language::En => "Used",
         }
     }
 

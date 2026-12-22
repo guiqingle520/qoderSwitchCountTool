@@ -128,6 +128,7 @@ pub fn render_accounts_table(
         .set_header(headers.into_iter().map(Cell::new).collect::<Vec<_>>());
 
     let mut total_remaining = 0.0;
+    let mut total_used = 0.0;
     let mut err_count = 0usize;
 
     for snap in snapshots {
@@ -197,6 +198,7 @@ pub fn render_accounts_table(
             _ => {
                 if let Some(q) = &snap.account.cached_quota {
                     total_remaining += q.total_remaining();
+                    total_used += q.total_used();
                     let plan_cell = if let Some(plan) = &q.plan {
                         let bar = render_bar_ansi(plan.percentage, 10);
                         let txt = format!(
@@ -209,6 +211,25 @@ pub fn render_accounts_table(
                         if plan.percentage >= 95.0 {
                             c.fg(Color::Red)
                         } else if plan.percentage >= 80.0 {
+                            c.fg(Color::Yellow)
+                        } else {
+                            c
+                        }
+                    } else if q.total_capacity() > 0.0 {
+                        let pct = q.plan_usage_pct();
+                        let pct_safe = if pct.is_finite() {
+                            pct.clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        let c = Cell::new(format!(
+                            "{} {} ({pct_safe:.0}%)",
+                            format_credits(q.total_remaining()),
+                            lang.rem_short(),
+                        ));
+                        if pct_safe >= 95.0 {
+                            c.fg(Color::Red)
+                        } else if pct_safe >= 80.0 {
                             c.fg(Color::Yellow)
                         } else {
                             c
@@ -287,9 +308,11 @@ pub fn render_accounts_table(
     match lang {
         Language::Zh => {
             out.push_str(&format!(
-                "账号数: {} | 剩余总积分: {} {} | 配置文件: {}\n",
+                "账号数: {} | 剩余总积分: {} {} | 已消耗总积分: {} {} | 配置文件: {}\n",
                 snapshots.len(),
                 format_credits(total_remaining),
+                lang.credits_unit(),
+                format_credits(total_used),
                 lang.credits_unit(),
                 cfg_path
             ));
@@ -302,9 +325,11 @@ pub fn render_accounts_table(
         }
         Language::En => {
             out.push_str(&format!(
-                "Accounts: {} | Total Remaining: {} {} | Config: {}\n",
+                "Accounts: {} | Total Remaining: {} {} | Total Used: {} {} | Config: {}\n",
                 snapshots.len(),
                 format_credits(total_remaining),
+                lang.credits_unit(),
+                format_credits(total_used),
                 lang.credits_unit(),
                 cfg_path
             ));
@@ -385,6 +410,7 @@ struct JsonAccountView<'a> {
     profile: Option<&'a crate::models::AccountProfile>,
     quota: Option<&'a crate::models::QuotaUsage>,
     total_remaining: f64,
+    total_used: f64,
 }
 
 // `qsw ls --json` 顶层序列化结构
@@ -392,6 +418,7 @@ struct JsonAccountView<'a> {
 struct JsonListOutput<'a> {
     total_accounts: usize,
     total_remaining: f64,
+    total_used: f64,
     accounts: Vec<JsonAccountView<'a>>,
 }
 
@@ -401,10 +428,12 @@ pub fn render_accounts_json(
     process_tokens: &EnvTokenSet,
 ) -> Result<String> {
     let mut total_remaining = 0.0;
+    let mut total_used = 0.0;
     let views: Vec<JsonAccountView> = snapshots
         .iter()
         .map(|s| {
             total_remaining += s.remaining_credits();
+            total_used += s.used_credits();
             let (state, error) = match &s.state {
                 FetchState::Idle => ("idle", None),
                 FetchState::Loading => ("loading", None),
@@ -426,6 +455,7 @@ pub fn render_accounts_json(
                 profile: s.account.cached_profile.as_ref(),
                 quota: s.account.cached_quota.as_ref(),
                 total_remaining: s.remaining_credits(),
+                total_used: s.used_credits(),
             }
         })
         .collect();
@@ -433,8 +463,60 @@ pub fn render_accounts_json(
     let payload = JsonListOutput {
         total_accounts: views.len(),
         total_remaining,
+        total_used,
         accounts: views,
     };
 
     Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AccountRecord, QuotaUsage, Region};
+
+    #[test]
+    fn render_table_and_json_include_total_used_and_org_percentage() {
+        let rec = AccountRecord {
+            name: "ent".to_string(),
+            key: "pt-ent-1234567890".to_string(),
+            region: Region::China,
+            detected_region: Some(Region::China),
+            base_url: None,
+            note: None,
+            added_at: Utc::now(),
+            cached_profile: None,
+            cached_quota: Some(QuotaUsage {
+                user_id: None,
+                user_type: Some("enterprise".to_string()),
+                usage_type: Some("credits".to_string()),
+                is_quota_exceeded: false,
+                expires_at: None,
+                plan: None,
+                addon: None,
+                org: Some(QuotaBucket {
+                    total: 3000.0,
+                    used: 1485.0,
+                    remaining: 1515.0,
+                    percentage: 49.5,
+                    unit: "credits".to_string(),
+                    available: true,
+                }),
+            }),
+            last_checked_at: None,
+        };
+        let snap = AccountSnapshot::from_record(rec, &EnvTokenSet::default(), &EnvTokenSet::default());
+
+        let zh = render_accounts_table(&[snap.clone()], &EnvTokenSet::default(), &EnvTokenSet::default(), "cfg.json", Language::Zh);
+        assert!(zh.contains("已消耗总积分: 1,485 积分"), "{zh}");
+        assert!(zh.contains("1,515 剩余 (50%)"), "{zh}");
+
+        let en = render_accounts_table(&[snap.clone()], &EnvTokenSet::default(), &EnvTokenSet::default(), "cfg.json", Language::En);
+        assert!(en.contains("Total Used: 1,485 credits"), "{en}");
+        assert!(en.contains("1,515 rem (50%)"), "{en}");
+
+        let json: serde_json::Value = serde_json::from_str(&render_accounts_json(&[snap], &EnvTokenSet::default()).unwrap()).unwrap();
+        assert_eq!(json["total_used"].as_f64(), Some(1485.0));
+        assert_eq!(json["accounts"][0]["total_used"].as_f64(), Some(1485.0));
+    }
 }

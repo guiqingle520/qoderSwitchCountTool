@@ -328,10 +328,12 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
     let indices = app.active_indices();
     let total_count = indices.len();
     let mut total_rem = 0.0;
+    let mut total_used = 0.0;
     let mut healthy_count = 0usize;
     for &idx in indices {
         let snap = &app.snapshots[idx];
         total_rem += snap.remaining_credits();
+        total_used += snap.used_credits();
         let is_err = matches!(snap.state, FetchState::Err(_));
         let is_exceeded = snap
             .account
@@ -343,62 +345,101 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
         }
     }
 
-    let mut kpi_right = vec![
-        Span::styled(
-            format!("{} ", lang.tui_rem_short_label()),
+    let rem_str = format_credits(total_rem);
+    let used_str = format_credits(total_used);
+    let build_kpi_right = |with_units: bool, with_healthy: bool, with_sort: bool| {
+        let mut spans = vec![
+            Span::styled(
+                format!("{} ", lang.tui_rem_short_label()),
+                Style::default().fg(theme.text_muted),
+            ),
+            Span::styled(
+                rem_str.clone(),
+                Style::default()
+                    .fg(active_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if with_units {
+            spans.push(Span::styled(
+                format!(" {}", lang.credits_unit()),
+                Style::default().fg(theme.text_secondary),
+            ));
+        }
+        spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+        spans.push(Span::styled(
+            format!("{} ", lang.tui_used_short_label()),
             Style::default().fg(theme.text_muted),
-        ),
-        Span::styled(
-            format_credits(total_rem),
+        ));
+        spans.push(Span::styled(
+            used_str.clone(),
             Style::default()
-                .fg(active_accent)
+                .fg(theme.text_primary)
                 .add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if area.width >= COMPACT_ID_MIN_WIDTH {
-        kpi_right.push(Span::styled(
-            format!(" {}", lang.credits_unit()),
-            Style::default().fg(theme.text_secondary),
         ));
-    }
-    kpi_right.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
-    kpi_right.push(Span::styled(
-        format!("{} ", lang.tui_healthy_label()),
-        Style::default().fg(theme.text_muted),
-    ));
-    kpi_right.push(Span::styled(
-        format!("{healthy_count}/{total_count}"),
-        Style::default().fg(theme.text_secondary),
-    ));
-
-    if area.width >= COMPACT_ID_MIN_WIDTH {
-        kpi_right.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
-        kpi_right.push(Span::styled(
-            format!("{} ", lang.tui_sort_short_label()),
-            Style::default().fg(theme.text_muted),
-        ));
-        kpi_right.push(Span::styled(
-            lang.sort_label(app.sort_by),
-            Style::default().fg(theme.text_secondary),
-        ));
-    }
-    kpi_right.push(Span::raw(" "));
+        if with_units {
+            spans.push(Span::styled(
+                format!(" {}", lang.credits_unit()),
+                Style::default().fg(theme.text_secondary),
+            ));
+        }
+        if with_healthy {
+            spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+            spans.push(Span::styled(
+                format!("{} ", lang.tui_healthy_label()),
+                Style::default().fg(theme.text_muted),
+            ));
+            spans.push(Span::styled(
+                format!("{healthy_count}/{total_count}"),
+                Style::default().fg(theme.text_secondary),
+            ));
+        }
+        if with_sort {
+            spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+            spans.push(Span::styled(
+                format!("{} ", lang.tui_sort_short_label()),
+                Style::default().fg(theme.text_muted),
+            ));
+            spans.push(Span::styled(
+                lang.sort_label(app.sort_by),
+                Style::default().fg(theme.text_secondary),
+            ));
+        }
+        spans.push(Span::raw(" "));
+        spans
+    };
 
     let kpi_left_w = line_width(&kpi_left);
-    let mut kpi_right_w = line_width(&kpi_right);
-    if kpi_left_w + kpi_right_w + 2 > avail_w {
-        // 极端窄屏下保留左端状态与精简右端余额，避免重叠
-        kpi_right = vec![
+    let wide_kpi = area.width >= COMPACT_ID_MIN_WIDTH;
+    let candidates = [
+        build_kpi_right(wide_kpi, true, wide_kpi),
+        build_kpi_right(false, true, false),
+        build_kpi_right(false, false, false),
+        vec![
             Span::styled(
-                format_credits(total_rem),
+                rem_str,
                 Style::default()
                     .fg(active_accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-        ];
-        kpi_right_w = line_width(&kpi_right);
-    }
+        ],
+    ];
+    let kpi_right = candidates
+        .into_iter()
+        .find(|spans| kpi_left_w + line_width(spans) + 2 <= avail_w)
+        .unwrap_or_else(|| {
+            vec![
+                Span::styled(
+                    format_credits(total_rem),
+                    Style::default()
+                        .fg(active_accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+            ]
+        });
+    let kpi_right_w = line_width(&kpi_right);
 
     let kpi_cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -534,6 +575,15 @@ fn extra_and_expiry_line(snap: &AccountSnapshot, lang: Language, theme: Theme) -
     Line::from(spans).right_aligned()
 }
 
+fn format_usage_pct(pct: f64) -> String {
+    let safe = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    format!(" ({safe:.0}%)")
+}
+
 fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool) {
     let lang = app.lang;
     let theme = app.theme;
@@ -662,17 +712,25 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                         if let Some(plan) = &q.plan {
                             let (remaining_style, total_style) =
                                 theme.table_quota_styles(plan.percentage, is_selected);
-                            let mut spans = theme.smooth_bar_spans(plan.percentage, 8);
-                            spans.push(Span::raw(" "));
-                            spans.push(Span::styled(
-                                format_credits(plan.remaining),
-                                remaining_style,
-                            ));
-                            spans.push(Span::styled(
-                                format!("/{}", format_credits(plan.total)),
-                                total_style,
-                            ));
-                            Line::from(spans)
+                            let pct_style = if is_selected && theme.mode == ColorMode::Ansi16 {
+                                Style::default().fg(Color::Black)
+                            } else {
+                                Style::default().fg(theme.quota_color(plan.percentage))
+                            };
+                            Line::from(vec![
+                                Span::styled(
+                                    format_credits(plan.remaining),
+                                    remaining_style,
+                                ),
+                                Span::styled(
+                                    format!("/{}", format_credits(plan.total)),
+                                    total_style,
+                                ),
+                                Span::styled(
+                                    format_usage_pct(plan.percentage),
+                                    pct_style,
+                                ),
+                            ])
                         } else {
                             let rem_style = if is_selected && theme.mode == ColorMode::Ansi16 {
                                 Style::default()
@@ -681,14 +739,24 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                             } else {
                                 Style::default().fg(theme.ok)
                             };
-                            Line::from(Span::styled(
+                            let mut spans = vec![Span::styled(
                                 format!(
                                     "{} {}",
                                     format_credits(q.total_remaining()),
                                     lang.rem_short()
                                 ),
                                 rem_style,
-                            ))
+                            )];
+                            if q.total_capacity() > 0.0 {
+                                let pct = q.plan_usage_pct();
+                                let pct_style = if is_selected && theme.mode == ColorMode::Ansi16 {
+                                    Style::default().fg(Color::Black)
+                                } else {
+                                    Style::default().fg(theme.quota_color(pct))
+                                };
+                                spans.push(Span::styled(format_usage_pct(pct), pct_style));
+                            }
+                            Line::from(spans)
                         }
                     } else if snap.state == FetchState::Loading {
                         Line::from(Span::styled(
@@ -742,14 +810,14 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
             Constraint::Length(3),
             Constraint::Length(15),
             Constraint::Min(14),
-            Constraint::Length(24),
+            Constraint::Length(20),
             Constraint::Length(16),
         ]
     } else {
         vec![
             Constraint::Length(3),
             Constraint::Min(14),
-            Constraint::Length(23),
+            Constraint::Length(19),
             Constraint::Length(15),
         ]
     };
@@ -1952,6 +2020,14 @@ mod tests {
             assert!(wide.contains("work-main"), "wide should show account name:\n{wide}");
             assert!(wide.contains("alice@acme.dev"), "wide should show identity:\n{wide}");
             assert!(
+                wide.contains(&format!("{} 1,350", lang.tui_used_short_label())),
+                "wide top bar should show total used credits:\n{wide}"
+            );
+            assert!(
+                wide.contains("1,650/3,000 (45%)"),
+                "wide table should show usage percentage:\n{wide}"
+            );
+            assert!(
                 wide.contains(lang.tui_inspector_title()),
                 "wide should show inspector title:\n{wide}"
             );
@@ -1963,6 +2039,14 @@ mod tests {
             let compact = render_to_string(&mut app, 88, 26);
             assert!(compact.contains("work-main"), "compact should show account:\n{compact}");
             assert!(
+                compact.contains(&format!("{} 1,350", lang.tui_used_short_label())),
+                "compact top bar should show total used credits:\n{compact}"
+            );
+            assert!(
+                compact.contains("1,650/3,000 (45%)"),
+                "compact table should show usage percentage:\n{compact}"
+            );
+            assert!(
                 compact.contains(&lang.tui_inspector_compact_title("work-main")),
                 "compact should show compact details title:\n{compact}"
             );
@@ -1973,6 +2057,43 @@ mod tests {
 
             let tiny = render_to_string(&mut app, 56, 16);
             assert!(tiny.contains("work-main"), "tiny should still render table:\n{tiny}");
+            assert!(
+                tiny.contains("1,650/3,000 (45%)"),
+                "tiny table should still show usage percentage:\n{tiny}"
+            );
+
+            // 验证无主套餐（仅组织包）的账号在列表中也会展示消耗百分比，并计入总已用
+            let mut org_only = crate::tui::tests::account("org-only", Region::Global);
+            org_only.cached_quota = Some(crate::models::QuotaUsage {
+                user_id: None,
+                user_type: Some("enterprise".to_string()),
+                usage_type: Some("credits".to_string()),
+                is_quota_exceeded: false,
+                expires_at: None,
+                plan: None,
+                addon: None,
+                org: Some(QuotaBucket {
+                    total: 3000.0,
+                    used: 1485.0,
+                    remaining: 1515.0,
+                    percentage: 49.5,
+                    unit: "credits".to_string(),
+                    available: true,
+                }),
+            });
+            let (mut org_app, _) = crate::tui::tests::test_app(vec![org_only]);
+            org_app.lang = lang;
+            org_app.theme = Theme::from_mode(ColorMode::TrueColor);
+            org_app.snapshots[0].state = FetchState::Ok;
+            let org_screen = render_to_string(&mut org_app, 132, 32);
+            assert!(
+                org_screen.contains(&format!("{} 1,485", lang.tui_used_short_label())),
+                "wide top bar should include org-only used credits:\n{org_screen}"
+            );
+            assert!(
+                org_screen.contains(&format!("1,515 {} (50%)", lang.rem_short())),
+                "org-only row should show usage percentage:\n{org_screen}"
+            );
 
             let standard = render_to_string(&mut app, 120, 30);
             for (screen, width) in [(&wide, 132), (&standard, 120), (&compact, 88), (&tiny, 56)] {

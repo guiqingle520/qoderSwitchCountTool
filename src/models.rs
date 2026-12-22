@@ -224,6 +224,27 @@ impl QuotaUsage {
         sum
     }
 
+    /// 计算所有可用额度桶的已消耗积分总和。
+    pub fn total_used(&self) -> f64 {
+        let mut sum = 0.0;
+        if let Some(p) = &self.plan {
+            if p.available {
+                sum += p.used.max(0.0);
+            }
+        }
+        if let Some(a) = &self.addon {
+            if a.available {
+                sum += a.used.max(0.0);
+            }
+        }
+        if let Some(o) = &self.org {
+            if o.available {
+                sum += o.used.max(0.0);
+            }
+        }
+        sum
+    }
+
     /// 计算所有可用额度桶的总容量之和。
     pub fn total_capacity(&self) -> f64 {
         let mut sum = 0.0;
@@ -524,6 +545,15 @@ impl AccountSnapshot {
             .cached_quota
             .as_ref()
             .map(QuotaUsage::total_remaining)
+            .unwrap_or(0.0)
+    }
+
+    /// 获取缓存额度中的总已消耗积分（无缓存时返回 `0.0`）。
+    pub fn used_credits(&self) -> f64 {
+        self.account
+            .cached_quota
+            .as_ref()
+            .map(QuotaUsage::total_used)
             .unwrap_or(0.0)
     }
 
@@ -888,5 +918,33 @@ mod tests {
 
         assert_eq!(RegionScope::default(), RegionScope::All);
         assert_eq!(RegionScope::All.short_tag(), "ALL");
+    }
+
+    #[test]
+    fn total_used_sums_only_available_buckets_and_clamps_negative() {
+        let mut snap = make_snap("u", 1650.0, 500.0, false, false);
+        {
+            let q = snap.account.cached_quota.as_mut().unwrap();
+            q.addon.as_mut().unwrap().used = 120.0;
+            q.org = Some(QuotaBucket {
+                total: 900.0,
+                used: 400.0,
+                remaining: 500.0,
+                percentage: 44.4,
+                unit: "credits".to_string(),
+                available: false,
+            });
+            assert!((q.total_used() - 1470.0).abs() < 0.01);
+        }
+        assert!((snap.used_credits() - 1470.0).abs() < 0.01);
+
+        {
+            let q = snap.account.cached_quota.as_mut().unwrap();
+            q.addon.as_mut().unwrap().used = -10.0;
+            assert!((q.total_used() - 1350.0).abs() < 0.01);
+        }
+
+        snap.account.cached_quota = None;
+        assert_eq!(snap.used_credits(), 0.0);
     }
 }
