@@ -48,13 +48,6 @@ use state::{Modal, TuiApp, TuiMessage};
 // 顶栏状态同步中的 Braille 点阵旋转动画帧
 pub(crate) const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-// TUI 启动时的默认最小窗口尺寸（列 × 行）：
-// - 144 列：左侧身份列可展示完整邮箱，右侧详情面板可使用完整 10 格进度条；
-// - 36 行：可同时展示更多账号并兼顾 1080p / 125% DPI 屏幕高度。
-// 仅在当前窗口小于目标尺寸时尝试放大，绝不缩小用户已手动拉大或最大化的窗口。
-const DEFAULT_MIN_COLS: u16 = 144;
-const DEFAULT_MIN_ROWS: u16 = 36;
-
 fn should_skip_window_resize_from_env(
     tmux: Option<&str>,
     sty: Option<&str>,
@@ -76,13 +69,14 @@ fn should_skip_window_resize_from_env(
 fn compute_startup_window_size(
     cur_cols: u16,
     cur_rows: u16,
+    settings: &crate::models::AppSettings,
     max_bounds: Option<(u16, u16)>,
 ) -> Option<(u16, u16)> {
-    if cur_cols == 0 || cur_rows == 0 {
+    if !settings.auto_resize || cur_cols == 0 || cur_rows == 0 {
         return None;
     }
-    let mut target_cols = cur_cols.max(DEFAULT_MIN_COLS);
-    let mut target_rows = cur_rows.max(DEFAULT_MIN_ROWS);
+    let mut target_cols = cur_cols.max(settings.min_cols);
+    let mut target_rows = cur_rows.max(settings.min_rows);
     if let Some((max_cols, max_rows)) = max_bounds {
         if max_cols > 0 {
             target_cols = target_cols.min(max_cols).max(cur_cols);
@@ -95,7 +89,7 @@ fn compute_startup_window_size(
 }
 
 #[cfg(windows)]
-fn try_resize_windows_conhost() -> bool {
+fn try_resize_windows_conhost(settings: &crate::models::AppSettings) -> bool {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
         GetConsoleScreenBufferInfo, GetConsoleWindow, GetLargestConsoleWindowSize, GetStdHandle,
@@ -130,7 +124,7 @@ fn try_resize_windows_conhost() -> bool {
             (largest.Y as u16).saturating_sub(2).max(cur_rows),
         ));
         let Some((target_cols, target_rows)) =
-            compute_startup_window_size(cur_cols, cur_rows, max_bounds)
+            compute_startup_window_size(cur_cols, cur_rows, settings, max_bounds)
         else {
             return true;
         };
@@ -163,7 +157,7 @@ fn try_resize_windows_conhost() -> bool {
     }
 }
 
-fn ensure_min_terminal_size(stdout: &mut Stdout) {
+fn ensure_min_terminal_size(stdout: &mut Stdout, settings: &crate::models::AppSettings) {
     if should_skip_window_resize_from_env(
         std::env::var("TMUX").ok().as_deref(),
         std::env::var("STY").ok().as_deref(),
@@ -174,13 +168,13 @@ fn ensure_min_terminal_size(stdout: &mut Stdout) {
     }
 
     #[cfg(windows)]
-    if try_resize_windows_conhost() {
+    if try_resize_windows_conhost(settings) {
         return;
     }
 
     if let Ok((cur_cols, cur_rows)) = terminal::size() {
         if let Some((target_cols, target_rows)) =
-            compute_startup_window_size(cur_cols, cur_rows, None)
+            compute_startup_window_size(cur_cols, cur_rows, settings, None)
         {
             let _ = write!(stdout, "\x1b[8;{target_rows};{target_cols}t");
             let _ = stdout.flush();
@@ -209,7 +203,7 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    fn enter(settings: &crate::models::AppSettings) -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         // 启用 bracketed paste 后终端会把整段粘贴内容作为单个 `Event::Paste` 上报，
@@ -221,7 +215,9 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(err.into());
         }
-        ensure_min_terminal_size(&mut stdout);
+        if settings.auto_resize {
+            ensure_min_terminal_size(&mut stdout, settings);
+        }
         let backend = CrosstermBackend::new(stdout);
         match Terminal::new(backend) {
             Ok(terminal) => Ok(Self { terminal }),
@@ -315,7 +311,7 @@ async fn run_tui_loop(
     client: QoderClient,
     lang: Language,
 ) -> Result<TuiExitAction> {
-    let mut guard = TerminalGuard::enter()?;
+    let mut guard = TerminalGuard::enter(&config.settings)?;
     let (tx, mut messages) = mpsc::unbounded_channel();
     #[cfg(windows)]
     {
@@ -399,7 +395,11 @@ async fn run_frames(
         let mut first_message = None;
         if !dirty {
             let toast_at = app.toast.as_ref().map(|(_, _, at)| *at + TOAST_DURATION);
-            let deadline = spinner_at.into_iter().chain(toast_at).min();
+            let deadline = spinner_at
+                .into_iter()
+                .chain(toast_at)
+                .chain(app.next_refresh)
+                .min();
             tokio::select! {
                 batch = input.recv() => first_input = batch,
                 message = messages.recv() => first_message = message,
@@ -500,6 +500,17 @@ async fn run_frames(
         if let Some(action) = exit {
             return Ok(action);
         }
+        app.check_auto_switch();
+        if app.next_refresh.is_some_and(|at| Instant::now() >= at) {
+            if app.in_flight == 0 && !app.snapshots.is_empty() && matches!(app.modal, Modal::None) {
+                app.refresh_all();
+                dirty = true;
+            } else if app.snapshots.is_empty() {
+                app.schedule_refresh();
+            } else {
+                app.next_refresh = Some(Instant::now() + Duration::from_secs(1));
+            }
+        }
         dirty |= app.show_pending_update_prompt();
 
         if app.in_flight == 0 && app.toast.is_none() {
@@ -535,6 +546,12 @@ async fn run_frames(
 
 fn dispatch_paste(app: &mut TuiApp, text: &str) -> bool {
     match app.modal {
+        Modal::Search(_) => {
+            app.query
+                .push_str(&paste::sanitize_pasted_single_line(text));
+            app.refilter();
+        }
+        Modal::Buckets => return false,
         Modal::Add(_) => app.handle_add_modal_paste(text),
         Modal::Import(_) => app.handle_import_paste(text),
         Modal::Proxy(_) => app.handle_proxy_paste(text),
@@ -624,14 +641,20 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
     if key.kind == KeyEventKind::Repeat {
         let safe = !key.modifiers.contains(KeyModifiers::CONTROL)
             && match app.modal {
-                Modal::None => matches!(
-                    key.code,
-                    KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
-                ) || matches!(
-                    key.code,
-                    KeyCode::Char(c) if matches!(normalize_shortcut_char(c), 'j' | 'k')
-                ),
-                Modal::Add(_) | Modal::Import(_) | Modal::RunDir(_) | Modal::Proxy(_) => matches!(
+                Modal::None => {
+                    matches!(
+                        key.code,
+                        KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                    ) || matches!(
+                        key.code,
+                        KeyCode::Char(c) if matches!(normalize_shortcut_char(c), 'j' | 'k')
+                    )
+                }
+                Modal::Search(_)
+                | Modal::Add(_)
+                | Modal::Import(_)
+                | Modal::RunDir(_)
+                | Modal::Proxy(_) => matches!(
                     key.code,
                     KeyCode::Char(_)
                         | KeyCode::Backspace
@@ -640,7 +663,10 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                         | KeyCode::Left
                         | KeyCode::Right
                 ),
-                Modal::ConfirmDelete { .. } | Modal::ConfirmUpdate { .. } | Modal::Help => false,
+                Modal::ConfirmDelete { .. }
+                | Modal::ConfirmUpdate { .. }
+                | Modal::Help
+                | Modal::Buckets => false,
             };
         if !safe {
             return None;
@@ -665,6 +691,26 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
     match app.modal {
+        Modal::Search(_) => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.close_active_modal();
+                }
+                KeyCode::Enter => app.modal = Modal::None,
+                KeyCode::Backspace => {
+                    app.query.pop();
+                }
+                KeyCode::Char(c) if !has_ctrl_or_alt && !c.is_control() => app.query.push(c),
+                _ => {}
+            }
+            app.refilter();
+        }
+        Modal::Buckets => match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => app.modal = Modal::None,
+            KeyCode::Up => app.move_selection(-1),
+            KeyCode::Down => app.move_selection(1),
+            _ => {}
+        },
         Modal::Add(_) => app.handle_add_modal_key(key),
         Modal::Import(_) => app.handle_import_key(key),
         Modal::Proxy(_) => app.handle_proxy_key(key),
@@ -698,6 +744,11 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
         Modal::RunDir(_) => app.handle_run_dir_modal_key(key),
         Modal::Help => app.handle_help_modal_key(key),
         Modal::None => match key.code {
+            KeyCode::Esc if app.filtered() => {
+                app.query.clear();
+                app.filter = state::AccountFilter::All;
+                app.refilter();
+            }
             KeyCode::Esc => return Some(TuiExitAction::Quit),
             KeyCode::Tab | KeyCode::BackTab => app.set_active_tab(app.active_tab.toggle()),
             KeyCode::Left => app.set_active_tab(state::RegionTab::Global),
@@ -720,6 +771,9 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
             }
             KeyCode::Char(c) if !has_ctrl_or_alt => match normalize_shortcut_char(c) {
                 'q' => return Some(TuiExitAction::Quit),
+                '/' => app.modal = Modal::Search(app.query.clone()),
+                'f' => app.cycle_filter(),
+                ' ' if app.selected_snapshot().is_some() => app.modal = Modal::Buckets,
                 '?' => app.modal = Modal::Help,
                 'p' => app.open_proxy_modal(),
                 '1' => app.set_active_tab(state::RegionTab::Global),
@@ -801,6 +855,36 @@ mod tests {
 
     pub(super) fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn search_isolates_shortcuts_and_escape_restores_list() {
+        let (mut app, _) = test_app(vec![
+            account("qa", Region::Global),
+            account("work", Region::Global),
+        ]);
+        let mut dirty = false;
+        let mut send = |app: &mut TuiApp, code| {
+            assert!(dispatch_input_batch(app, &[key(code)], true, &mut dirty).is_none())
+        };
+        for c in "/q".chars() {
+            send(&mut app, KeyCode::Char(c));
+        }
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(app.active_indices().len(), 1);
+        assert_eq!(app.selected_name().as_deref(), Some("qa"));
+        send(&mut app, KeyCode::Char('/'));
+        send(&mut app, KeyCode::Char('x'));
+        assert!(app.selected_snapshot().is_none());
+        send(&mut app, KeyCode::Esc);
+        assert_eq!(app.query, "q");
+        send(&mut app, KeyCode::Esc);
+        assert_eq!(app.active_indices().len(), 2);
+        send(&mut app, KeyCode::Char(' '));
+        assert!(matches!(app.modal, Modal::Buckets));
+        send(&mut app, KeyCode::Esc);
+        send(&mut app, KeyCode::Char('f'));
+        assert!(app.filtered());
     }
 
     #[tokio::test]
@@ -1289,25 +1373,35 @@ mod tests {
 
     #[test]
     fn startup_window_size_grows_small_windows_and_never_shrinks() {
+        let settings = crate::models::AppSettings::default();
+        let mut custom = settings.clone();
+        custom.min_cols = 156;
+        custom.min_rows = 40;
         assert_eq!(
-            compute_startup_window_size(120, 30, None),
-            Some((DEFAULT_MIN_COLS, DEFAULT_MIN_ROWS))
+            compute_startup_window_size(120, 30, &custom, None),
+            Some((156, 40))
         );
-        assert_eq!(compute_startup_window_size(160, 44, None), None);
+        custom.auto_resize = false;
+        assert_eq!(compute_startup_window_size(120, 30, &custom, None), None);
         assert_eq!(
-            compute_startup_window_size(180, 28, None),
-            Some((180, DEFAULT_MIN_ROWS))
+            compute_startup_window_size(120, 30, &settings, None),
+            Some((settings.min_cols, settings.min_rows))
+        );
+        assert_eq!(compute_startup_window_size(160, 44, &settings, None), None);
+        assert_eq!(
+            compute_startup_window_size(180, 28, &settings, None),
+            Some((180, settings.min_rows))
         );
         assert_eq!(
-            compute_startup_window_size(120, 30, Some((136, 34))),
+            compute_startup_window_size(120, 30, &settings, Some((136, 34))),
             Some((136, 34))
         );
         // 即使屏幕上限小于当前尺寸，也不主动缩小用户窗口
         assert_eq!(
-            compute_startup_window_size(150, 40, Some((136, 34))),
+            compute_startup_window_size(150, 40, &settings, Some((136, 34))),
             None
         );
-        assert_eq!(compute_startup_window_size(0, 30, None), None);
+        assert_eq!(compute_startup_window_size(0, 30, &settings, None), None);
     }
 
     #[test]

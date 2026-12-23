@@ -667,6 +667,10 @@ fn parse_bucket(val: &Value, is_org: bool) -> Option<QuotaBucket> {
     let unit = pick_str(val, &["unit"]).unwrap_or_else(|| "credits".to_string());
 
     Some(QuotaBucket {
+        expires_at: val
+            .get("expiresAt")
+            .or_else(|| val.get("expires_at"))
+            .and_then(parse_timestamp),
         total,
         used,
         remaining,
@@ -846,6 +850,14 @@ mod tests {
         );
         // 任务数远大于上限时确实发生了排队（峰值应大于 1）
         assert!(peak.load(Ordering::SeqCst) > 1);
+    }
+
+    #[test]
+    fn independent_bucket_dates() {
+        let q=parse_quota_usage(&json!({"expiresAt":1794240000,"userQuota":{"total":5},"addOnQuota":{"total":10,"expires_at":1794240100},"orgResourcePackage":{"total":15,"expiresAt":1794240200}})).unwrap();
+        assert!(q.plan.unwrap().expires_at.is_none());
+        assert_eq!(q.addon.unwrap().expires_at.unwrap().timestamp(), 1794240100);
+        assert_eq!(q.org.unwrap().expires_at.unwrap().timestamp(), 1794240200);
     }
 
     #[test]

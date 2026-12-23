@@ -57,7 +57,8 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut TuiApp) {
     render_footer(f, chunks[2], app, shortcut_lines);
 
     match &app.modal {
-        Modal::None => {}
+        Modal::None | Modal::Search(_) => {}
+        Modal::Buckets => render_buckets(f, area, app),
         Modal::Add(state) => render_add_modal(f, area, state, app.lang, app.theme),
         Modal::Import(state) => render_import_modal(f, area, app, state),
         Modal::Proxy(state) => super::modal_proxy::render_proxy_modal(f, area, state, app),
@@ -454,15 +455,138 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
         kpi_cols[1],
     );
 
-    // === Row 2: Subtle Divider ===
-    let rule = "─".repeat(usize::from(area.width));
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            rule,
-            Style::default().fg(theme.border_subtle),
-        ))),
-        rows[2],
+    let zh = lang == Language::Zh;
+    let mut notices = Vec::new();
+    let mut soon = 0;
+    for snap in app
+        .snapshots
+        .iter()
+        .filter(|s| app.active_tab.matches_account(&s.account))
+    {
+        soon += usize::from(super::state::expiring(snap));
+        if snap.is_active_effective(&app.process_tokens)
+            && matches!(snap.state, FetchState::Ok)
+            && snap.account.cached_quota.is_some()
+            && snap.usage_pct() >= 80.0
+        {
+            let p = snap.usage_pct();
+            let label = if zh { "当前已用" } else { "Active usage" };
+            notices.push(Span::styled(
+                format!(" ! {label} {:.0}% ", p.floor()),
+                Style::default()
+                    .fg(if p >= 95.0 { theme.err } else { theme.warn })
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    if soon > 0 {
+        notices.push(Span::styled(
+            if zh {
+                format!(" {soon} 个账号即将到期 ")
+            } else {
+                format!(" {soon} expiring soon ")
+            },
+            Style::default().fg(theme.warn),
+        ));
+    }
+    if app.filtered() || matches!(app.modal, Modal::Search(_)) {
+        use super::state::AccountFilter::*;
+        let filter = match (app.filter, zh) {
+            (All, _) => "",
+            (Healthy, true) => "健康",
+            (Healthy, false) => "Healthy",
+            (Extra, true) => "附加包",
+            (Extra, false) => "Extra",
+            (Expiring, true) => "7天内到期",
+            (Expiring, false) => "Due in 7d",
+        };
+        let hint = if matches!(app.modal, Modal::Search(_)) {
+            "▏ Enter / Esc"
+        } else {
+            "  Esc ×"
+        };
+        notices.insert(
+            0,
+            Span::styled(
+                format!(
+                    " {filter} / {}{hint} ",
+                    truncate_to_display_width(&app.query, avail_w.saturating_sub(30).min(32))
+                ),
+                Style::default().fg(active_accent),
+            ),
+        );
+    }
+    notices.push(Span::styled(
+        "─".repeat(avail_w.saturating_sub(line_width(&notices))),
+        Style::default().fg(theme.border_subtle),
+    ));
+    f.render_widget(Paragraph::new(Line::from(notices)), rows[2]);
+}
+
+fn render_buckets(f: &mut Frame, area: Rect, app: &TuiApp) {
+    let Some(s) = app.selected_snapshot() else {
+        return;
+    };
+    let lang = app.lang;
+    let zh = lang == Language::Zh;
+    let t = app.theme;
+    let accent = t.region_accent(app.active_tab);
+    let popup = centered_rect_clamped(52, 80, 72, 15, area);
+    f.render_widget(Clear, popup);
+    let title = if zh { "分包明细" } else { "Credit details" };
+    let block = t.modal_block(
+        Line::from(format!(" {title} · {} ", s.account.name)),
+        Some(Line::from(" Esc ")),
+        accent,
     );
+    let mut lines = Vec::new();
+    if let Some(q) = &s.account.cached_quota {
+        lines.push(Line::from(format!(
+            " {}  {}",
+            if zh { "账号周期" } else { "Account cycle" },
+            format_expiry(q.expires_at, lang)
+        )));
+        for (label, b) in [
+            (lang.tui_bucket_plan(), &q.plan),
+            (lang.tui_bucket_addon(), &q.addon),
+            (lang.tui_bucket_org(), &q.org),
+        ] {
+            let Some(b) = b else { continue };
+            let status = match (b.available, zh) {
+                (true, true) => "剩余",
+                (true, false) => "left",
+                (false, true) => "不可用",
+                (false, false) => "inactive",
+            };
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {label}  "),
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(
+                    "{status} {} / {}",
+                    format_credits(b.remaining),
+                    format_credits(b.total)
+                )),
+            ]));
+            let (_, color) = format_compact_expiry(b.expires_at, lang, t);
+            let date = if b.expires_at.is_some() {
+                format_expiry(b.expires_at, lang)
+            } else if zh {
+                "未提供".into()
+            } else {
+                "Unknown".into()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("   {}  {date}", lang.tui_bucket_expires()),
+                Style::default().fg(color),
+            )));
+        }
+    } else {
+        lines.push(Line::from(lang.detail_no_quota()));
+    }
+    f.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 // 响应式工作区：宽屏 (>= 112) 左右分栏；窄屏 (< 112) 上下堆叠自适应
@@ -526,10 +650,14 @@ fn format_compact_expiry(
         (lang.expiry_expired().to_string(), theme.err)
     } else if days == 0 {
         (lang.expiry_lt_one_day().to_string(), theme.err)
-    } else if days <= 7 {
+    } else if diff <= chrono::Duration::days(7) {
         (
             format!("{days}{}", lang.expiry_days_suffix()),
-            theme.warn,
+            if diff <= chrono::Duration::days(3) {
+                theme.err
+            } else {
+                theme.warn
+            },
         )
     } else {
         (
@@ -610,7 +738,16 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
         let msg = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
-                format!("  {}", lang.tui_empty_tab_table(active_region)),
+                if app.filtered() {
+                    if lang == Language::Zh {
+                        "  没有匹配账号 · Esc 清除筛选"
+                    } else {
+                        "  No matches · Esc to reset"
+                    }
+                    .to_owned()
+                } else {
+                    format!("  {}", lang.tui_empty_tab_table(active_region))
+                },
                 Style::default().fg(theme.text_muted),
             )),
         ])
@@ -691,6 +828,15 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                         .add_modifier(Modifier::BOLD)
                 },
             )];
+            if snap.cycle_reset {
+                name_spans.insert(
+                    0,
+                    Span::styled(
+                        if lang == Language::Zh { "新 " } else { "NEW " },
+                        Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    ),
+                );
+            }
             if snap.account.effective_region() == Region::Auto {
                 name_spans.push(Span::styled(
                     " AUTO",
@@ -1016,47 +1162,41 @@ fn render_inspector_wide(f: &mut Frame, area: Rect, app: &TuiApp) {
             ));
         }
         lines.push(Line::from(summary_spans));
-        if let Some(plan) = &q.plan {
-            lines.push(bucket_progress_line(
-                lang.tui_bucket_plan(),
-                plan,
-                label_w,
-                bar_w,
-                theme,
-            ));
-        }
-        if let Some(addon) = q
-            .addon
-            .as_ref()
-            .filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0))
-        {
-            lines.push(bucket_progress_line(
+        let visible_extra = |b: &&QuotaBucket| b.available && (b.total > 0.0 || b.remaining > 0.0);
+        for (label, bucket) in [
+            (lang.tui_bucket_plan(), q.plan.as_ref()),
+            (
                 lang.tui_bucket_addon(),
-                addon,
-                label_w,
-                bar_w,
-                theme,
-            ));
+                q.addon.as_ref().filter(visible_extra),
+            ),
+            (lang.tui_bucket_org(), q.org.as_ref().filter(visible_extra)),
+        ] {
+            let Some(bucket) = bucket else { continue };
+            lines.push(bucket_progress_line(label, bucket, label_w, bar_w, theme));
+            if bucket.expires_at.is_some() {
+                let (_, color) = format_compact_expiry(bucket.expires_at, lang, theme);
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {}  {}",
+                        lang.tui_bucket_expires(),
+                        format_expiry(bucket.expires_at, lang)
+                    ),
+                    Style::default().fg(color),
+                )));
+            }
         }
-        if let Some(org) = q
-            .org
-            .as_ref()
-            .filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0))
-        {
-            lines.push(bucket_progress_line(
-                lang.tui_bucket_org(),
-                org,
-                label_w,
-                bar_w,
-                theme,
-            ));
-        }
-        lines.push(aligned_meta_line(
+        let mut expiry = aligned_meta_line(
             lang.tui_bucket_expires(),
             format_expiry(q.expires_at, lang),
             label_w,
             theme,
-        ));
+        );
+        if let Some(value) = expiry.spans.last_mut() {
+            value.style = value
+                .style
+                .fg(format_compact_expiry(q.expires_at, lang, theme).1);
+        }
+        lines.push(expiry);
     } else if !matches!(snap.state, FetchState::Err(_)) {
         lines.push(Line::from(Span::styled(
             lang.detail_no_quota(),
@@ -1731,6 +1871,7 @@ mod tests {
             is_quota_exceeded: false,
             expires_at: Some(Utc::now() + chrono::Duration::days(15)),
             plan: Some(QuotaBucket {
+                expires_at: None,
                 total: 3000.0,
                 used: 1350.0,
                 remaining: 1650.0,
@@ -1739,6 +1880,7 @@ mod tests {
                 available: true,
             }),
             addon: Some(QuotaBucket {
+                expires_at: None,
                 total: 500.0,
                 used: 0.0,
                 remaining: 500.0,
@@ -1790,6 +1932,57 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[tokio::test]
+    async fn filters_alerts_and_bucket_dates() {
+        let mut app = build_rich_test_app(Language::Zh);
+        app.query = "ALICE@".into();
+        app.refilter();
+        assert_eq!(app.active_indices().len(), 1);
+        app.query.clear();
+        for _ in 0..2 {
+            app.cycle_filter();
+            assert_eq!(app.active_indices().len(), 1);
+        }
+        app.cycle_filter();
+        assert!(app.active_indices().is_empty());
+        let q = app.snapshots[0].account.cached_quota.as_mut().unwrap();
+        q.expires_at = Some(Utc::now() + chrono::Duration::days(2));
+        q.plan.as_mut().unwrap().used = 3000.;
+        q.addon.as_mut().unwrap().used = 400.;
+        q.addon.as_mut().unwrap().expires_at = Some(Utc::now() + chrono::Duration::days(12));
+        let date = q
+            .addon
+            .as_ref()
+            .unwrap()
+            .expires_at
+            .unwrap()
+            .with_timezone(&Local)
+            .format("%Y-%m-%d")
+            .to_string();
+        app.refilter();
+        let screen = render_to_string(&mut app, 144, 36);
+        assert!(screen.contains("当前已用 97%") && screen.contains("1 个账号即将到期"));
+        assert!(screen.contains(&date));
+        app.modal = Modal::Buckets;
+        let details = render_to_string(&mut app, 88, 24);
+        assert!(details.contains(&date) && details.contains("未提供"));
+        for (days, color) in [
+            (3, app.theme.err),
+            (7, app.theme.warn),
+            (8, app.theme.text_secondary),
+        ] {
+            assert_eq!(
+                format_compact_expiry(
+                    Some(Utc::now() + chrono::Duration::days(days)),
+                    app.lang,
+                    app.theme
+                )
+                .1,
+                color
+            );
+        }
     }
 
     #[tokio::test]
@@ -2131,6 +2324,7 @@ mod tests {
                 plan: None,
                 addon: None,
                 org: Some(QuotaBucket {
+                    expires_at: None,
                     total: 3000.0,
                     used: 1485.0,
                     remaining: 1515.0,
@@ -2163,6 +2357,7 @@ mod tests {
                 is_quota_exceeded: false,
                 expires_at: Some(Utc::now() + chrono::Duration::days(8)),
                 plan: Some(QuotaBucket {
+                    expires_at: None,
                     total: 3000.0,
                     used: 3000.0,
                     remaining: 0.0,
@@ -2172,6 +2367,7 @@ mod tests {
                 }),
                 addon: None,
                 org: Some(QuotaBucket {
+                    expires_at: None,
                     total: 3000.0,
                     used: 101.0,
                     remaining: 2899.0,

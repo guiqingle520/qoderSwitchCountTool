@@ -156,6 +156,8 @@ impl fmt::Display for RegionScope {
 /// 单个积分额度桶（主套餐额度、加油包或组织资源包）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaBucket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     /// 总额度上限。
     pub total: f64,
     /// 已消耗额度。
@@ -376,6 +378,17 @@ fn paths_equal_str(a: &str, b: &str) -> bool {
 /// 随账号列表一并持久化的工具级全局设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default = "default_auto_resize")]
+    pub auto_resize: bool,
+    #[serde(default = "default_min_cols")]
+    pub min_cols: u16,
+    #[serde(default = "default_min_rows")]
+    pub min_rows: u16,
+    #[serde(default = "default_refresh_secs")]
+    pub refresh_secs: u32,
+    #[serde(default = "default_auto_switch")]
+    pub auto_switch: bool,
+
     /// 默认 `qodercli` 命令名或可执行文件路径。
     #[serde(default = "default_cli_bin")]
     pub cli_bin: String,
@@ -405,9 +418,30 @@ fn default_timeout_secs() -> u64 {
     15
 }
 
+fn default_auto_resize() -> bool {
+    true
+}
+fn default_min_cols() -> u16 {
+    144
+}
+fn default_min_rows() -> u16 {
+    36
+}
+fn default_refresh_secs() -> u32 {
+    300
+}
+fn default_auto_switch() -> bool {
+    false
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            auto_resize: default_auto_resize(),
+            min_cols: default_min_cols(),
+            min_rows: default_min_rows(),
+            refresh_secs: default_refresh_secs(),
+            auto_switch: default_auto_switch(),
             cli_bin: default_cli_bin(),
             cn_cli_bin: None,
             timeout_secs: default_timeout_secs(),
@@ -518,6 +552,7 @@ impl EnvTokenSet {
 /// 运行时账号快照，组合本地记录、实时请求状态以及进程/User 级环境变量激活标记。
 #[derive(Debug, Clone)]
 pub struct AccountSnapshot {
+    pub cycle_reset: bool,
     pub account: AccountRecord,
     // Alias changes produce a new snapshot. Keep Unicode lowercasing out of the comparator.
     sort_name: String,
@@ -537,6 +572,7 @@ impl AccountSnapshot {
         let is_active_process = process_tokens.matches_region_key(eff, &account.key);
         let is_active_user = user_tokens.matches_region_key(eff, &account.key);
         Self {
+            cycle_reset: false,
             sort_name: account.name.to_lowercase(),
             account,
             state: FetchState::Idle,
@@ -667,9 +703,11 @@ pub fn sort_snapshots(snapshots: &mut [AccountSnapshot], sort_by: SortBy) {
 }
 
 /// 从账号快照列表中选出健康、未超额且剩余积分最多的最优账号。
-pub fn pick_best_account(accounts: &[AccountSnapshot]) -> Option<&AccountSnapshot> {
+pub fn pick_best_account<'a>(
+    accounts: impl IntoIterator<Item = &'a AccountSnapshot>,
+) -> Option<&'a AccountSnapshot> {
     accounts
-        .iter()
+        .into_iter()
         // 排除本次刷新报错的账号，以及无缓存额度或已被服务端标记为超额的账号
         .filter(|snap| !matches!(snap.state, FetchState::Err(_)))
         .filter(|snap| {
@@ -705,6 +743,7 @@ mod tests {
             is_quota_exceeded: exceeded,
             expires_at: None,
             plan: Some(QuotaBucket {
+                expires_at: None,
                 total: 3000.0,
                 used: 3000.0 - plan_rem,
                 remaining: plan_rem,
@@ -714,6 +753,7 @@ mod tests {
             }),
             addon: if addon_rem > 0.0 {
                 Some(QuotaBucket {
+                    expires_at: None,
                     total: addon_rem,
                     used: 0.0,
                     remaining: addon_rem,
@@ -728,6 +768,7 @@ mod tests {
         };
 
         AccountSnapshot {
+            cycle_reset: false,
             sort_name: name.to_lowercase(),
             account: AccountRecord {
                 name: name.to_string(),
@@ -943,6 +984,7 @@ mod tests {
             let q = snap.account.cached_quota.as_mut().unwrap();
             q.addon.as_mut().unwrap().used = 120.0;
             q.org = Some(QuotaBucket {
+                expires_at: None,
                 total: 900.0,
                 used: 400.0,
                 remaining: 500.0,
@@ -970,6 +1012,7 @@ mod tests {
         {
             let q = snap.account.cached_quota.as_mut().unwrap();
             q.org = Some(QuotaBucket {
+                expires_at: None,
                 total: 3000.0,
                 used: 101.0,
                 remaining: 2899.0,
@@ -1002,6 +1045,7 @@ mod tests {
         let high = make_snap("high-usage", 88.0, 0.0, false, false); // ~97.1%
         let mut with_org = make_snap("with-org", 0.0, 0.0, false, false);
         with_org.account.cached_quota.as_mut().unwrap().org = Some(QuotaBucket {
+            expires_at: None,
             total: 3000.0,
             used: 101.0,
             remaining: 2899.0,

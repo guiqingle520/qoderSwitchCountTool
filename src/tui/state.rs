@@ -171,10 +171,55 @@ pub(super) enum Modal {
     ConfirmUpdate { tag: String, focus: UpdateFocus },
     RunDir(Box<RunDirModalState>),
     Help,
+    Search(String),
+    Buckets,
 }
 
 // TUI 应用核心运行时状态容器
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccountFilter {
+    #[default]
+    All,
+    Healthy,
+    Extra,
+    Expiring,
+}
+
+pub(super) fn expiring(s: &AccountSnapshot) -> bool {
+    let now = Utc::now();
+    s.account
+        .cached_quota
+        .as_ref()
+        .and_then(|q| q.expires_at)
+        .is_some_and(|d| d > now && d <= now + chrono::Duration::days(7))
+}
+
+impl AccountFilter {
+    fn matches(self, s: &AccountSnapshot) -> bool {
+        let q = s.account.cached_quota.as_ref();
+        match self {
+            Self::All => true,
+            Self::Healthy => {
+                matches!(s.state, FetchState::Ok)
+                    && q.is_some_and(|q| !q.is_quota_exceeded && q.total_remaining() > 0.0)
+            }
+            Self::Extra => q.is_some_and(|q| {
+                [&q.addon, &q.org]
+                    .into_iter()
+                    .flatten()
+                    .any(|b| b.available && (b.total > 0.0 || b.remaining > 0.0))
+            }),
+            Self::Expiring => expiring(s),
+        }
+    }
+}
+
 pub(super) struct TuiApp {
+    pub(super) query: String,
+    pub(super) filter: AccountFilter,
+    pub(super) next_refresh: Option<Instant>,
+    auto_check: Option<(RegionTab, u64)>,
+    user_tokens_loaded: bool,
     pub(super) config: AppConfig,
     pub(super) lang: Language,
     pub(super) theme: Theme,
@@ -236,7 +281,8 @@ impl TuiApp {
 
         sort_snapshots(&mut snapshots, SortBy::Remaining);
 
-        let (global_indices, china_indices) = Self::partition_indices(&snapshots);
+        let (global_indices, china_indices) =
+            Self::partition_indices(&snapshots, "", AccountFilter::All);
         let has_global = !global_indices.is_empty();
         let has_china = !china_indices.is_empty();
 
@@ -268,6 +314,11 @@ impl TuiApp {
         let saver = ConfigSaver::new(tx.clone());
 
         Self {
+            query: String::new(),
+            filter: AccountFilter::All,
+            next_refresh: None,
+            auto_check: None,
+            user_tokens_loaded: false,
             config,
             lang,
             theme: Theme::detect(),
@@ -316,10 +367,27 @@ impl TuiApp {
         self.toast = Some((msg.into(), is_error, Instant::now()));
     }
 
-    fn partition_indices(snapshots: &[AccountSnapshot]) -> (Vec<usize>, Vec<usize>) {
+    fn partition_indices(
+        snapshots: &[AccountSnapshot],
+        query: &str,
+        filter: AccountFilter,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let needle = query.trim().to_lowercase();
         let mut global = Vec::new();
         let mut china = Vec::new();
         for (idx, snap) in snapshots.iter().enumerate() {
+            if !filter.matches(snap)
+                || !(needle.is_empty()
+                    || snap.account.name.to_lowercase().contains(&needle)
+                    || snap
+                        .account
+                        .cached_profile
+                        .as_ref()
+                        .and_then(|p| p.email.as_ref())
+                        .is_some_and(|e| e.to_lowercase().contains(&needle)))
+            {
+                continue;
+            }
             if RegionTab::Global.matches_account(&snap.account) {
                 global.push(idx);
             } else {
@@ -524,12 +592,47 @@ impl TuiApp {
         self.table_state_for_mut(tab).select(Some(next));
     }
 
-    // 触发所有已配置账号的并发刷新
+    // 更新两个页签的筛选结果，尽量保留原选中账号。
+    pub(super) fn refilter(&mut self) {
+        let g = self.selected_name_for(RegionTab::Global);
+        let c = self.selected_name_for(RegionTab::China);
+        (self.global_indices, self.china_indices) =
+            Self::partition_indices(&self.snapshots, &self.query, self.filter);
+        self.restore_all_selections(g.as_deref(), c.as_deref());
+    }
+
+    pub(super) fn filtered(&self) -> bool {
+        !self.query.is_empty() || self.filter != AccountFilter::All
+    }
+
+    pub(super) fn cycle_filter(&mut self) {
+        use AccountFilter::*;
+        self.filter = match self.filter {
+            All => Healthy,
+            Healthy => Extra,
+            Extra => Expiring,
+            Expiring => All,
+        };
+        self.refilter();
+    }
+
+    pub(super) fn schedule_refresh(&mut self) {
+        let secs = self.config.settings.refresh_secs;
+        self.next_refresh =
+            (secs > 0).then(|| Instant::now() + std::time::Duration::from_secs(secs.into()));
+    }
+
     pub(super) fn refresh_all(&mut self) {
+        if self.in_flight > 0 {
+            return;
+        }
+        self.schedule_refresh();
         if self.snapshots.is_empty() {
             self.set_toast(self.lang.toast_no_accounts_add(), false);
             return;
         }
+        self.auto_check = (cfg!(windows) && self.config.settings.auto_switch)
+            .then_some((self.active_tab, self.token_request_id));
         let accounts: Vec<AccountRecord> = self
             .snapshots
             .iter_mut()
@@ -628,6 +731,12 @@ impl TuiApp {
             }
             match res.outcome {
                 Ok((quota, profile)) => {
+                    snap.cycle_reset = snap.account.cached_quota.as_ref().is_some_and(|old| {
+                        old.expires_at
+                            .zip(quota.expires_at)
+                            .is_some_and(|(a, b)| b > a)
+                            && quota.total_used() < old.total_used()
+                    });
                     snap.account.cached_quota = Some(quota);
                     if let Some(p) = profile {
                         snap.account.cached_profile = Some(p);
@@ -636,6 +745,7 @@ impl TuiApp {
                     snap.state = FetchState::Ok;
                 }
                 Err(err) => {
+                    snap.cycle_reset = false;
                     snap.state = FetchState::Err(err);
                 }
             }
@@ -644,6 +754,55 @@ impl TuiApp {
         // 所有并发请求均已返回时记录刷新时间（本地时区）。
         if self.in_flight == 0 {
             self.last_refresh = Some(now.with_timezone(&Local).format("%H:%M:%S").to_string());
+        }
+    }
+
+    // Only use successful results from a full refresh. Search never limits the candidate pool.
+    fn auto_candidate(&self) -> Option<&AccountSnapshot> {
+        let region = self.active_tab.as_region();
+        let current = self.user_tokens.for_region(region)?;
+        let active = self.snapshots.iter().find(|s| {
+            s.account.key == current
+                && s.account.effective_region() == region
+                && s.is_active_effective(&self.process_tokens)
+        })?;
+        let quota = active.account.cached_quota.as_ref()?;
+        if !matches!(active.state, FetchState::Ok)
+            || quota.total_capacity() <= 0.0
+            || quota.total_remaining() > 0.0
+        {
+            return None;
+        }
+        pick_best_account(self.snapshots.iter().filter(|s| {
+            s.account.effective_region() == region
+                && s.account.key != current
+                && AccountFilter::Healthy.matches(s)
+        }))
+    }
+
+    pub(super) fn check_auto_switch(&mut self) {
+        if self.in_flight != 0 || !self.user_tokens_loaded {
+            return;
+        }
+        if self.auto_check.take() != Some((self.active_tab, self.token_request_id))
+            || self.pending_switch.is_some()
+            || self.pending_clear.is_some()
+            || !matches!(self.modal, Modal::None)
+        {
+            return;
+        }
+        if let Some(best) = self.auto_candidate() {
+            let account = best.account.clone();
+            let rem = best.remaining_credits();
+            self.switch_to_account(
+                &account.name,
+                &account.key,
+                account.effective_region(),
+                Some(rem),
+                self.user_tokens
+                    .for_region(self.active_tab.as_region())
+                    .map(str::to_owned),
+            );
         }
     }
 
@@ -658,7 +817,8 @@ impl TuiApp {
         let sel_cn = self.selected_name_for(RegionTab::China);
         self.update_active_flags();
         sort_snapshots(&mut self.snapshots, self.sort_by);
-        (self.global_indices, self.china_indices) = Self::partition_indices(&self.snapshots);
+        (self.global_indices, self.china_indices) =
+            Self::partition_indices(&self.snapshots, &self.query, self.filter);
         self.restore_all_selections(sel_glb.as_deref(), sel_cn.as_deref());
         true
     }
@@ -686,6 +846,7 @@ impl TuiApp {
     }
 
     pub(super) fn apply_user_tokens(&mut self, tokens: EnvTokenSet) -> bool {
+        self.user_tokens_loaded = true;
         let mut changed = false;
         for (idx, region) in [Region::Global, Region::China].into_iter().enumerate() {
             let token = tokens.for_region(region);
@@ -720,7 +881,10 @@ impl TuiApp {
         if matches!(self.modal, Modal::None) {
             return false;
         }
-        self.modal = Modal::None;
+        if let Modal::Search(old) = std::mem::replace(&mut self.modal, Modal::None) {
+            self.query = old;
+            self.refilter();
+        }
         true
     }
 
@@ -739,6 +903,7 @@ impl TuiApp {
     // 仅当弹窗当前焦点在单行文本输入框时，Windows 才应将快速连击按键合成为粘贴文本
     pub(super) fn modal_accepts_text_paste(&self) -> bool {
         match &self.modal {
+            Modal::Search(_) => true,
             Modal::Add(state) => state.focus != super::modal_add::AddField::Region,
             Modal::Import(state) => state.accepts_input(),
             Modal::Proxy(state) => state.accepts_input(),
@@ -861,7 +1026,14 @@ impl TuiApp {
 
     // 按账号所属区域把全局 User 级 PAT 写入交给后台任务（注册表写入 + 广播会阻塞 UI），
     // 完成后经 TokenSwitched 消息回主线程更新激活指示与 toast。
-    fn switch_to_account(&mut self, name: &str, key: &str, region: Region, best_credits: Option<f64>) {
+    fn switch_to_account(
+        &mut self,
+        name: &str,
+        key: &str,
+        region: Region,
+        best_credits: Option<f64>,
+        expected_user: Option<String>,
+    ) {
         self.token_request_id += 1;
         let request_id = self.token_request_id;
         self.pending_switch = Some(PendingTokenSwitch {
@@ -874,8 +1046,17 @@ impl TuiApp {
         let token = key.to_string();
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
-            let result = write_user_persistent_token_for(region, &token)
-                .map_err(|err| format!("{err:#}"));
+            let result = (|| {
+                if let Some(expected) = expected_user {
+                    anyhow::ensure!(
+                        read_user_persistent_tokens()?.for_region(region)
+                            == Some(expected.as_str()),
+                        "Active account changed during refresh"
+                    );
+                }
+                write_user_persistent_token_for(region, &token)
+            })()
+            .map_err(|err| format!("{err:#}"));
             let _ = tx.send(TuiMessage::TokenSwitched { request_id, result });
         });
     }
@@ -938,6 +1119,7 @@ impl TuiApp {
             &account.key,
             account.effective_region(),
             None,
+            None,
         );
     }
 
@@ -960,7 +1142,7 @@ impl TuiApp {
         });
         match best {
             Some((name, key, region, rem)) => {
-                self.switch_to_account(&name, &key, region, Some(rem));
+                self.switch_to_account(&name, &key, region, Some(rem), None);
             }
             None => {
                 self.set_toast(self.lang.toast_no_best(self.active_tab.as_region()), true);
@@ -1183,7 +1365,7 @@ impl TuiApp {
                 ];
                 self.snapshots.retain(|s| s.account.name != target_name);
                 (self.global_indices, self.china_indices) =
-                    Self::partition_indices(&self.snapshots);
+                    Self::partition_indices(&self.snapshots, &self.query, self.filter);
                 self.restore_all_selections(selections[0].as_deref(), selections[1].as_deref());
                 self.set_toast(self.lang.toast_deleted(&target_name), false);
             }
@@ -1238,6 +1420,85 @@ impl TuiApp {
 mod tests {
     use super::*;
     use crate::tui::tests::{account, test_app};
+
+    #[tokio::test]
+    async fn auto_switch_requires_fresh_exhaustion_and_same_region() {
+        let (mut app, _) = test_app(vec![
+            account("a", Region::Global),
+            account("b", Region::Global),
+            account("c", Region::China),
+        ]);
+        app.process_tokens = EnvTokenSet::default();
+        for s in &mut app.snapshots {
+            if s.account.name == "a" {
+                app.user_tokens.global = Some(s.account.key.clone());
+            }
+            let remaining = match s.account.name.as_str() {
+                "a" => 0,
+                "b" => 10,
+                _ => 100,
+            };
+            s.account.cached_quota=Some(crate::api::parse_quota_usage(&serde_json::json!({"userQuota":{"total":100,"remaining":remaining},"addOnQuota":{"total":10,"remaining":1}})).unwrap());
+            s.state = FetchState::Ok;
+        }
+        app.update_active_flags();
+        assert!(app.auto_candidate().is_none());
+        let i = app
+            .snapshots
+            .iter()
+            .position(|s| s.account.name == "a")
+            .unwrap();
+        app.snapshots[i]
+            .account
+            .cached_quota
+            .as_mut()
+            .unwrap()
+            .addon = None;
+        assert_eq!(app.auto_candidate().unwrap().account.name, "b");
+        app.snapshots[i].state = FetchState::Err("timeout".into());
+        assert!(app.auto_candidate().is_none());
+        app.snapshots[i].state = FetchState::Ok;
+        app.process_tokens.global = Some("override".into());
+        assert!(app.auto_candidate().is_none());
+    }
+
+    #[tokio::test]
+    async fn renewal_and_refresh_settings() {
+        let mut a = account("a", Region::Global);
+        let key = a.key.clone();
+        let mut quota = crate::api::parse_quota_usage(
+            &serde_json::json!({"userQuota":{"total":100,"remaining":1},"expiresAt":1794240000}),
+        )
+        .unwrap();
+        a.cached_quota = Some(quota.clone());
+        let (mut app, _) = test_app(vec![a]);
+        assert!(!app.config.settings.auto_switch);
+        app.schedule_refresh();
+        assert!(app.next_refresh.unwrap() > Instant::now() + std::time::Duration::from_secs(290));
+        app.config.settings.refresh_secs = 0;
+        app.schedule_refresh();
+        assert!(app.next_refresh.is_none());
+        quota.expires_at = quota.expires_at.map(|d| d + chrono::Duration::days(30));
+        quota.plan.as_mut().unwrap().used = 0.0;
+        app.apply_update(
+            "a",
+            &key,
+            AccountFetchResult {
+                detected_region: None,
+                outcome: Ok((quota.clone(), None)),
+            },
+        );
+        assert!(app.snapshots[0].cycle_reset);
+        app.apply_update(
+            "a",
+            &key,
+            AccountFetchResult {
+                detected_region: None,
+                outcome: Ok((quota, None)),
+            },
+        );
+        assert!(!app.snapshots[0].cycle_reset);
+    }
 
     #[tokio::test]
     async fn import_file_picker_preserves_input_on_cancel_and_waits_for_confirmation() {

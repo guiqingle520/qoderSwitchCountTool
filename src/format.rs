@@ -476,6 +476,7 @@ mod tests {
                 plan: None,
                 addon: None,
                 org: Some(QuotaBucket {
+                    expires_at: None,
                     total: 3000.0,
                     used: 1485.0,
                     remaining: 1515.0,
@@ -519,6 +520,7 @@ mod tests {
                 is_quota_exceeded: false,
                 expires_at: None,
                 plan: Some(QuotaBucket {
+                    expires_at: None,
                     total: 3000.0,
                     used: 3000.0,
                     remaining: 0.0,
@@ -528,6 +530,7 @@ mod tests {
                 }),
                 addon: None,
                 org: Some(QuotaBucket {
+                    expires_at: None,
                     total: 3000.0,
                     used: 101.0,
                     remaining: 2899.0,

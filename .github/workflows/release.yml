@@ -20,7 +20,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     concurrency:
-      group: qsw-build-windows-2025
+      group: qsw-release-windows-2025-${{ github.ref }}
       cancel-in-progress: false
     env:
       QSW_TARGET: x86_64-pc-windows-msvc
@@ -79,7 +79,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 25
     concurrency:
-      group: qsw-build-macos-15-intel
+      group: qsw-release-macos-15-intel-${{ github.ref }}
       cancel-in-progress: false
 
     steps:

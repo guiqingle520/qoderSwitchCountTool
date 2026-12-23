@@ -1,6 +1,6 @@
 [package]
 name = "qoder-switch"
-version = "0.7.10"
+version = "0.7.11"
 edition = "2021"
 description = "View Qoder CLI account credits and switch Personal Access Tokens across Global and CN regions"
 

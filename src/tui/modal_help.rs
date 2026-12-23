@@ -32,7 +32,7 @@ pub(super) fn render_help_modal(f: &mut Frame, area: Rect, app: &TuiApp) {
     let theme = app.theme;
     let accent = theme.region_accent(app.active_tab);
 
-    let popup = centered_rect_clamped(56, 74, 78, 17, area);
+    let popup = centered_rect_clamped(56, 74, 78, 20, area);
     f.render_widget(Clear, popup);
 
     let title_left = Line::from(Span::styled(
@@ -57,6 +57,36 @@ pub(super) fn render_help_modal(f: &mut Frame, area: Rect, app: &TuiApp) {
         Line::from(Span::styled(lang.modal_help_sec_nav(), sec_style)),
         shortcut_row("Tab / ←→ / 1-2", lang.modal_help_nav_tabs(), 14, theme),
         shortcut_row("↑↓ / j k", lang.modal_help_nav_move(), 14, theme),
+        shortcut_row(
+            "/",
+            if lang == crate::i18n::Language::Zh {
+                "搜索别名或邮箱"
+            } else {
+                "Alias / email"
+            },
+            14,
+            theme,
+        ),
+        shortcut_row(
+            "f",
+            if lang == crate::i18n::Language::Zh {
+                "筛选 · Esc 清除"
+            } else {
+                "Filter · Esc reset"
+            },
+            14,
+            theme,
+        ),
+        shortcut_row(
+            "Space",
+            if lang == crate::i18n::Language::Zh {
+                "分包明细"
+            } else {
+                "Credit details"
+            },
+            14,
+            theme,
+        ),
         shortcut_row("s", lang.modal_help_nav_sort(), 14, theme),
         shortcut_row("l", lang.modal_help_nav_lang(), 14, theme),
         shortcut_row("p", lang.proxy_title(), 14, theme),
