@@ -75,28 +75,12 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    name: Build macOS (x86_64 + arm64)
+    runs-on: macos-15-intel
+    timeout-minutes: 25
     concurrency:
-      group: qsw-build-${{ matrix.runner }}
+      group: qsw-build-macos-15-intel
       cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            package: qsw-macos-x64
-          - arch: arm64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            package: qsw-macos-arm64
-    env:
-      QSW_ARCH: ${{ matrix.arch }}
-      QSW_TARGET: ${{ matrix.target }}
-      QSW_PACKAGE: ${{ matrix.package }}
 
     steps:
       - name: Check out source
@@ -105,27 +89,33 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --target "$QSW_TARGET"
-
-      - name: Build and test release
         run: |
-          cargo +stable build --release --locked --target "$QSW_TARGET"
-          cargo +stable test --release --locked --target "$QSW_TARGET"
+          rustup toolchain install stable --profile minimal \
+            --target x86_64-apple-darwin \
+            --target aarch64-apple-darwin
 
-      - name: Verify and package archive
+      - name: Build and test macOS x86_64 and cross-compile arm64
+        run: |
+          cargo +stable build --release --locked --target x86_64-apple-darwin
+          cargo +stable test --release --locked --target x86_64-apple-darwin
+          cargo +stable build --release --locked --target aarch64-apple-darwin
+
+      - name: Verify and package archives
         shell: bash
         env:
           EXPECTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
         run: |
           set -euo pipefail
-          stage_dir="$RUNNER_TEMP/stage-$QSW_PACKAGE"
-          pkg_dir="$RUNNER_TEMP/pkg-$QSW_PACKAGE"
-          mkdir -p "$stage_dir" "$pkg_dir"
-          install -m 755 "target/$QSW_TARGET/release/qsw" "$stage_dir/qsw"
-          install -m 644 README.md "$stage_dir/README.md"
+          pkg_dir="$RUNNER_TEMP/pkg-macos"
+          mkdir -p "$pkg_dir"
 
-          lipo "$stage_dir/qsw" -verify_arch "$QSW_ARCH"
-          ver_out="$("$stage_dir/qsw" --version)"
+          # Package and smoke-test native x86_64 binary
+          x64_stage="$RUNNER_TEMP/stage-qsw-macos-x64"
+          mkdir -p "$x64_stage"
+          install -m 755 "target/x86_64-apple-darwin/release/qsw" "$x64_stage/qsw"
+          install -m 644 README.md "$x64_stage/README.md"
+          lipo "$x64_stage/qsw" -verify_arch x86_64
+          ver_out="$("$x64_stage/qsw" --version)"
           echo "Built version: $ver_out"
           if [ -n "$EXPECTED_TAG" ]; then
             expected_ver="${EXPECTED_TAG#[vV]}"
@@ -137,15 +127,24 @@ jobs:
                 ;;
             esac
           fi
-          QSW_CONFIG_DIR="$RUNNER_TEMP/qsw-smoke" "$stage_dir/qsw" ls --no-refresh
+          QSW_CONFIG_DIR="$RUNNER_TEMP/qsw-smoke" "$x64_stage/qsw" ls --no-refresh
+          COPYFILE_DISABLE=1 tar -czf "$pkg_dir/qsw-macos-x64.tar.gz" -C "$x64_stage" qsw README.md
 
-          COPYFILE_DISABLE=1 tar -czf "$pkg_dir/$QSW_PACKAGE.tar.gz" -C "$stage_dir" qsw README.md
+          # Package cross-compiled arm64 binary and verify Mach-O architecture
+          arm64_stage="$RUNNER_TEMP/stage-qsw-macos-arm64"
+          mkdir -p "$arm64_stage"
+          install -m 755 "target/aarch64-apple-darwin/release/qsw" "$arm64_stage/qsw"
+          install -m 644 README.md "$arm64_stage/README.md"
+          lipo "$arm64_stage/qsw" -verify_arch arm64
+          COPYFILE_DISABLE=1 tar -czf "$pkg_dir/qsw-macos-arm64.tar.gz" -C "$arm64_stage" qsw README.md
 
-      - name: Upload macOS release archive
+      - name: Upload macOS release archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.package }}
-          path: ${{ runner.temp }}/pkg-${{ matrix.package }}/${{ matrix.package }}.tar.gz
+          name: release-qsw-macos
+          path: |
+            ${{ runner.temp }}/pkg-macos/qsw-macos-x64.tar.gz
+            ${{ runner.temp }}/pkg-macos/qsw-macos-arm64.tar.gz
           if-no-files-found: error
 
   publish:

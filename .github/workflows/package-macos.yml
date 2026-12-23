@@ -10,28 +10,12 @@ permissions:
 
 jobs:
   package:
-    name: Package macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    name: Package macOS (x86_64 + arm64)
+    runs-on: macos-15-intel
+    timeout-minutes: 25
     concurrency:
-      group: qsw-build-${{ matrix.runner }}
+      group: qsw-build-macos-15-intel
       cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            package: qsw-macos-x64
-          - arch: arm64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            package: qsw-macos-arm64
-    env:
-      QSW_ARCH: ${{ matrix.arch }}
-      QSW_TARGET: ${{ matrix.target }}
-      QSW_PACKAGE: ${{ matrix.package }}
 
     steps:
       - name: Check out source
@@ -40,30 +24,49 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --target "$QSW_TARGET"
-
-      - name: Build and test release
         run: |
-          cargo +stable build --release --locked --target "$QSW_TARGET"
-          cargo +stable test --release --locked --target "$QSW_TARGET"
+          rustup toolchain install stable --profile minimal \
+            --target x86_64-apple-darwin \
+            --target aarch64-apple-darwin
 
-      - name: Verify and package executable
+      - name: Build and test macOS x86_64 and cross-compile arm64
+        run: |
+          cargo +stable build --release --locked --target x86_64-apple-darwin
+          cargo +stable test --release --locked --target x86_64-apple-darwin
+          cargo +stable build --release --locked --target aarch64-apple-darwin
+
+      - name: Verify and package executables
         shell: bash
         run: |
-          package_dir="$RUNNER_TEMP/$QSW_PACKAGE"
-          mkdir -p "$package_dir"
-          install -m 755 "target/$QSW_TARGET/release/qsw" "$package_dir/qsw"
-          install -m 644 README.md "$package_dir/README.md"
+          set -euo pipefail
+          x64_dir="$RUNNER_TEMP/qsw-macos-x64"
+          mkdir -p "$x64_dir"
+          install -m 755 "target/x86_64-apple-darwin/release/qsw" "$x64_dir/qsw"
+          install -m 644 README.md "$x64_dir/README.md"
+          lipo "$x64_dir/qsw" -verify_arch x86_64
+          "$x64_dir/qsw" --version
+          QSW_CONFIG_DIR="$RUNNER_TEMP/qsw-smoke-test" "$x64_dir/qsw" ls --no-refresh
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/qsw-macos-x64.tar.gz" -C "$x64_dir" qsw README.md
 
-          lipo "$package_dir/qsw" -verify_arch "$QSW_ARCH"
-          "$package_dir/qsw" --version
-          QSW_CONFIG_DIR="$RUNNER_TEMP/qsw-smoke-test" "$package_dir/qsw" ls --no-refresh
+          arm64_dir="$RUNNER_TEMP/qsw-macos-arm64"
+          mkdir -p "$arm64_dir"
+          install -m 755 "target/aarch64-apple-darwin/release/qsw" "$arm64_dir/qsw"
+          install -m 644 README.md "$arm64_dir/README.md"
+          lipo "$arm64_dir/qsw" -verify_arch arm64
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/qsw-macos-arm64.tar.gz" -C "$arm64_dir" qsw README.md
 
-          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/$QSW_PACKAGE.tar.gz" -C "$package_dir" qsw README.md
-
-      - name: Upload macOS package
+      - name: Upload macOS x64 package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ runner.temp }}/${{ matrix.package }}.tar.gz
+          name: qsw-macos-x64.tar.gz
+          path: ${{ runner.temp }}/qsw-macos-x64.tar.gz
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload macOS arm64 package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qsw-macos-arm64.tar.gz
+          path: ${{ runner.temp }}/qsw-macos-arm64.tar.gz
           archive: false
           if-no-files-found: error
