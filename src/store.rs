@@ -849,6 +849,7 @@ pub fn stage_import_accounts(
             added_at: Utc::now(),
             cached_profile: None,
             cached_quota: None,
+            history: Vec::new(),
             last_checked_at: None,
         };
         match add_account(&mut draft, record.clone(), force) {
@@ -890,6 +891,7 @@ mod tests {
             added_at: Utc::now(),
             cached_profile: None,
             cached_quota: None,
+            history: Vec::new(),
             last_checked_at: None,
         });
 
@@ -947,6 +949,7 @@ mod tests {
             added_at: Utc::now(),
             cached_profile: None,
             cached_quota: None,
+            history: Vec::new(),
             last_checked_at: None,
         });
         save_config_to(&path, &cfg).unwrap();
@@ -1140,6 +1143,7 @@ intl, pt-intl-key-444444444444, global
             added_at: Utc::now(),
             cached_profile: None,
             cached_quota: None,
+            history: Vec::new(),
             last_checked_at: None,
         };
         add_account(&mut cfg, rec.clone(), false).unwrap();
@@ -1324,6 +1328,7 @@ intl, pt-intl-key-444444444444, global
             added_at: Utc::now(),
             cached_profile: None,
             cached_quota: None,
+            history: Vec::new(),
             last_checked_at: None,
         };
         add_account(&mut cfg, rec.clone(), false).unwrap();

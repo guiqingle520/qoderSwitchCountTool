@@ -156,6 +156,7 @@ impl TuiApp {
                     added_at: Utc::now(),
                     cached_profile: None,
                     cached_quota: None,
+                    history: Vec::new(),
                     last_checked_at: None,
                 };
 

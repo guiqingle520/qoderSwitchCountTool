@@ -485,6 +485,7 @@ mod tests {
                     available: true,
                 }),
             }),
+            history: Vec::new(),
             last_checked_at: None,
         };
         let snap = AccountSnapshot::from_record(rec, &EnvTokenSet::default(), &EnvTokenSet::default());
@@ -539,6 +540,7 @@ mod tests {
                     available: true,
                 }),
             }),
+            history: Vec::new(),
             last_checked_at: None,
         };
         let snap = AccountSnapshot::from_record(rec, &EnvTokenSet::default(), &EnvTokenSet::default());

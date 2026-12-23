@@ -36,11 +36,10 @@ impl AccountFetchResult {
             record.detected_region = Some(region);
         }
         let (quota, profile) = self.outcome.map_err(anyhow::Error::msg)?;
-        record.cached_quota = Some(quota);
+        record.record_usage(quota, Utc::now());
         if let Some(profile) = profile {
             record.cached_profile = Some(profile);
         }
-        record.last_checked_at = Some(Utc::now());
         Ok(())
     }
 }

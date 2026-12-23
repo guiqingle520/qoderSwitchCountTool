@@ -58,6 +58,7 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut TuiApp) {
 
     match &app.modal {
         Modal::None | Modal::Search(_) => {}
+        Modal::Batch { region, offset } => render_batch(f, area, app, *region, *offset),
         Modal::Buckets => render_buckets(f, area, app),
         Modal::Add(state) => render_add_modal(f, area, state, app.lang, app.theme),
         Modal::Import(state) => render_import_modal(f, area, app, state),
@@ -330,9 +331,15 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
     let total_count = indices.len();
     let mut total_rem = 0.0;
     let mut total_used = 0.0;
+    let mut today = 0.0;
+    let mut observed = 0;
     let mut healthy_count = 0usize;
     for &idx in indices {
         let snap = &app.snapshots[idx];
+        if let Some(delta) = snap.account.today_used() {
+            today += delta;
+            observed += 1;
+        }
         total_rem += snap.remaining_credits();
         total_used += snap.used_credits();
         let is_err = matches!(snap.state, FetchState::Err(_));
@@ -489,6 +496,37 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
             Style::default().fg(theme.warn),
         ));
     }
+    if total_count > 0 {
+        let label = if zh { "今日" } else { "Today" };
+        let value = if observed == 0 {
+            "—".to_owned()
+        } else {
+            format!("+{}", format_credits(today))
+        };
+        let coverage = if observed > 0 && observed < total_count {
+            format!(" ({observed}/{total_count})")
+        } else {
+            String::new()
+        };
+        notices.push(Span::styled(
+            format!(" {label} {value}{coverage} "),
+            Style::default().fg(theme.info),
+        ));
+    }
+    if !app.marked.is_empty() {
+        let n = app.marked.len();
+        notices.insert(
+            0,
+            Span::styled(
+                if zh {
+                    format!(" 已选 {n} · r 刷新 · g 区域 · d 删除 · Esc 清空 ")
+                } else {
+                    format!(" {n} marked · r refresh · g region · d delete · Esc clear ")
+                },
+                Style::default().fg(theme.ok),
+            ),
+        );
+    }
     if app.filtered() || matches!(app.modal, Modal::Search(_)) {
         use super::state::AccountFilter::*;
         let filter = match (app.filter, zh) {
@@ -523,6 +561,128 @@ fn render_top_bar(f: &mut Frame, area: Rect, app: &TuiApp) {
     f.render_widget(Paragraph::new(Line::from(notices)), rows[2]);
 }
 
+fn render_batch(f: &mut Frame, area: Rect, app: &TuiApp, region: Option<Region>, offset: usize) {
+    let zh = app.lang == Language::Zh;
+    let t = app.theme;
+    let n = app.marked.len();
+    let title = match (region, zh) {
+        (None, true) => format!(" 删除 {n} 个账号？ "),
+        (None, false) => format!(" Delete {n} accounts? "),
+        (Some(r), true) => format!(" {n} 个账号改为 < {} > ", r.short_tag()),
+        (Some(r), false) => format!(" Set {n} accounts to < {} > ", r.short_tag()),
+    };
+    let popup = centered_rect_clamped(48, 76, 76, 8 + n.min(10) as u16, area);
+    f.render_widget(Clear, popup);
+    let block = t.modal_block(
+        Line::from(title),
+        Some(Line::from(" Esc ")),
+        if region.is_some() { t.info } else { t.err },
+    );
+    let rows = usize::from(block.inner(popup).height.saturating_sub(4)).max(1);
+    let start = offset.min(n.saturating_sub(rows));
+    let mut lines = vec![Line::from(if zh {
+        " ↑↓ 查看 · y 确认 · Esc 取消"
+    } else {
+        " ↑↓ review · y confirm · Esc cancel"
+    })];
+    if region.is_some() {
+        lines.push(Line::from(if zh {
+            " ←→ 选择区域，变更会清空旧额度和历史"
+        } else {
+            " ←→ region · changes clear quota history"
+        }));
+    }
+    lines.push(Line::from(Span::styled(
+        if zh {
+            " 不修改环境变量或自定义地址"
+        } else {
+            " Environment and custom URLs stay unchanged"
+        },
+        Style::default().fg(t.warn),
+    )));
+    for (i, name) in app.marked.iter().enumerate().skip(start).take(rows) {
+        let active = app
+            .snapshots
+            .iter()
+            .any(|s| s.account.name == *name && (s.is_active_user || s.is_active_process));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {}/{}  {}{}",
+                i + 1,
+                n,
+                if active {
+                    if zh {
+                        "[生效] "
+                    } else {
+                        "[active] "
+                    }
+                } else {
+                    ""
+                },
+                name
+            ),
+            Style::default().fg(if active { t.warn } else { t.text_primary }),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+fn trend_line(s: &AccountSnapshot, lang: Language, t: Theme) -> Line<'static> {
+    let zh = lang == Language::Zh;
+    let trend = s.account.trend();
+    let graph = trend.graph;
+    let label = if zh { "消耗" } else { "Usage" };
+    let prediction = if matches!(s.state, FetchState::Err(_)) {
+        if zh {
+            "缓存".into()
+        } else {
+            "cached".into()
+        }
+    } else if s
+        .account
+        .cached_quota
+        .as_ref()
+        .is_some_and(|q| q.total_capacity() > 0. && q.total_remaining() == 0.)
+    {
+        if zh {
+            "已用尽".into()
+        } else {
+            "empty".into()
+        }
+    } else if let Some(h) = trend.hours_left {
+        let eta = if h < 0.1 {
+            "<0.1".into()
+        } else {
+            format!("{h:.1}")
+        };
+        if zh {
+            format!("预计 {eta}h 耗尽")
+        } else {
+            format!("~{eta}h left")
+        }
+    } else if zh {
+        "暂无预估".into()
+    } else {
+        "ETA —".into()
+    };
+    let rate = trend
+        .per_hour
+        .map(|v| format!("  {}/h", format_credits(v)))
+        .unwrap_or_default();
+    Line::from(vec![
+        Span::styled(format!("{label} "), Style::default().fg(t.text_muted)),
+        Span::styled(
+            if graph.is_empty() {
+                "—".into()
+            } else {
+                graph
+            },
+            Style::default().fg(t.info),
+        ),
+        Span::raw(format!("{rate}  {prediction}")),
+    ])
+}
+
 fn render_buckets(f: &mut Frame, area: Rect, app: &TuiApp) {
     let Some(s) = app.selected_snapshot() else {
         return;
@@ -531,7 +691,7 @@ fn render_buckets(f: &mut Frame, area: Rect, app: &TuiApp) {
     let zh = lang == Language::Zh;
     let t = app.theme;
     let accent = t.region_accent(app.active_tab);
-    let popup = centered_rect_clamped(52, 80, 72, 15, area);
+    let popup = centered_rect_clamped(52, 80, 72, 17, area);
     f.render_widget(Clear, popup);
     let title = if zh { "分包明细" } else { "Credit details" };
     let block = t.modal_block(
@@ -541,6 +701,7 @@ fn render_buckets(f: &mut Frame, area: Rect, app: &TuiApp) {
     );
     let mut lines = Vec::new();
     if let Some(q) = &s.account.cached_quota {
+        lines.push(trend_line(s, lang, t));
         lines.push(Line::from(format!(
             " {}  {}",
             if zh { "账号周期" } else { "Account cycle" },
@@ -838,10 +999,16 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                 );
             }
             if snap.account.effective_region() == Region::Auto {
-                name_spans.push(Span::styled(
-                    " AUTO",
-                    Style::default().fg(theme.text_muted),
-                ));
+                name_spans.push(Span::styled(" AUTO", Style::default().fg(theme.text_muted)));
+            }
+            if app.marked.contains(&snap.account.name) {
+                name_spans.insert(
+                    0,
+                    Span::styled(
+                        "[x] ",
+                        Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+                    ),
+                );
             }
             let name_cell = Cell::from(Line::from(name_spans));
 
@@ -1162,6 +1329,7 @@ fn render_inspector_wide(f: &mut Frame, area: Rect, app: &TuiApp) {
             ));
         }
         lines.push(Line::from(summary_spans));
+        lines.push(trend_line(snap, lang, theme));
         let visible_extra = |b: &&QuotaBucket| b.available && (b.total > 0.0 || b.remaining > 0.0);
         for (label, bucket) in [
             (lang.tui_bucket_plan(), q.plan.as_ref()),
@@ -1406,6 +1574,7 @@ fn render_inspector_compact(f: &mut Frame, area: Rect, app: &TuiApp) {
                 Style::default().fg(theme.text_secondary),
             ));
             right_lines.push(Line::from(summary_spans));
+            right_lines.push(trend_line(snap, lang, theme));
             if let Some(plan) = &q.plan {
                 right_lines.push(bucket_progress_line(
                     lang.tui_bucket_plan(),
@@ -1932,6 +2101,36 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[tokio::test]
+    async fn trend_and_marked_confirmations_render_in_both_languages() {
+        for lang in [Language::Zh, Language::En] {
+            let mut app = build_rich_test_app(lang);
+            let acc = &mut app.snapshots[0].account;
+            let now = Utc::now();
+            for i in 0..2 {
+                let q = crate::api::parse_quota_usage(
+                    &serde_json::json!({"userQuota":{"total":100,"used":i*10}}),
+                )
+                .unwrap();
+                acc.record_usage(q, now - chrono::Duration::hours(1 - i));
+            }
+            let screen = render_to_string(&mut app, 144, 36);
+            assert!(screen.contains("9.0h") && screen.contains("10/h") && screen.contains("▁█"));
+            app.toggle_mark();
+            let screen = render_to_string(&mut app, 144, 36);
+            assert!(screen.contains("[x]"));
+            app.open_batch(false);
+            let screen = render_to_string(&mut app, 88, 24);
+            assert!(screen.contains(if lang == Language::Zh {
+                "删除 1 个账号"
+            } else {
+                "Delete 1 accounts"
+            }));
+            app.open_batch(true);
+            assert!(render_to_string(&mut app, 88, 24).contains("< CN >"));
+        }
     }
 
     #[tokio::test]

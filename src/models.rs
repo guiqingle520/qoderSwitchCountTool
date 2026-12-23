@@ -330,6 +330,8 @@ pub struct AccountRecord {
     pub cached_quota: Option<QuotaUsage>,
     #[serde(default)]
     pub last_checked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<crate::usage::Sample>,
 }
 
 impl AccountRecord {
@@ -780,6 +782,7 @@ mod tests {
                 added_at: Utc::now(),
                 cached_profile: None,
                 cached_quota: Some(quota),
+                history: Vec::new(),
                 last_checked_at: Some(Utc::now()),
             },
             state: if err {

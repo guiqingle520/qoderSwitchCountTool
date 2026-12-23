@@ -551,7 +551,7 @@ fn dispatch_paste(app: &mut TuiApp, text: &str) -> bool {
                 .push_str(&paste::sanitize_pasted_single_line(text));
             app.refilter();
         }
-        Modal::Buckets => return false,
+        Modal::Batch { .. } | Modal::Buckets => return false,
         Modal::Add(_) => app.handle_add_modal_paste(text),
         Modal::Import(_) => app.handle_import_paste(text),
         Modal::Proxy(_) => app.handle_proxy_paste(text),
@@ -666,6 +666,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                 Modal::ConfirmDelete { .. }
                 | Modal::ConfirmUpdate { .. }
                 | Modal::Help
+                | Modal::Batch { .. }
                 | Modal::Buckets => false,
             };
         if !safe {
@@ -705,6 +706,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
             }
             app.refilter();
         }
+        Modal::Batch { .. } => app.handle_batch_key(key),
         Modal::Buckets => match key.code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => app.modal = Modal::None,
             KeyCode::Up => app.move_selection(-1),
@@ -744,6 +746,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
         Modal::RunDir(_) => app.handle_run_dir_modal_key(key),
         Modal::Help => app.handle_help_modal_key(key),
         Modal::None => match key.code {
+            KeyCode::Esc if !app.marked.is_empty() => app.marked.clear(),
             KeyCode::Esc if app.filtered() => {
                 app.query.clear();
                 app.filter = state::AccountFilter::All;
@@ -762,13 +765,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                     app.set_toast(app.lang.toast_no_accounts_add(), false);
                 }
             }
-            KeyCode::Delete => {
-                if let Some(name) = app.selected_name() {
-                    app.modal = Modal::ConfirmDelete { name };
-                } else {
-                    app.set_toast(app.lang.toast_no_accounts_add(), false);
-                }
-            }
+            KeyCode::Delete => app.open_batch(false),
             KeyCode::Char(c) if !has_ctrl_or_alt => match normalize_shortcut_char(c) {
                 'q' => return Some(TuiExitAction::Quit),
                 '/' => app.modal = Modal::Search(app.query.clone()),
@@ -788,7 +785,9 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                     }
                 }
                 'b' => app.switch_best(),
-                'r' => app.refresh_all(),
+                'r' => app.refresh_marked(),
+                'm' => app.toggle_mark(),
+                'g' => app.open_batch(true),
                 's' => app.cycle_sort(),
                 'c' => app.clear_current_region(),
                 'u' => {
@@ -803,13 +802,7 @@ fn dispatch_key(app: &mut TuiApp, key: KeyEvent, dirty: &mut bool) -> Option<Tui
                         app.active_tab.as_region(),
                     ));
                 }
-                'd' => {
-                    if let Some(name) = app.selected_name() {
-                        app.modal = Modal::ConfirmDelete { name };
-                    } else {
-                        app.set_toast(app.lang.toast_no_accounts_add(), false);
-                    }
-                }
+                'd' => app.open_batch(false),
                 _ if !c.is_ascii() => app.set_toast(app.lang.toast_ime_hint(), false),
                 _ => return None,
             },
@@ -836,6 +829,7 @@ mod tests {
             added_at: chrono::Utc::now(),
             cached_profile: None,
             cached_quota: None,
+            history: Vec::new(),
             last_checked_at: None,
         }
     }

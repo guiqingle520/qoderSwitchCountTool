@@ -108,6 +108,36 @@ pub(super) fn render_help_modal(f: &mut Frame, area: Rect, app: &TuiApp) {
         shortcut_row("x", lang.modal_help_sw_run(), 8, theme),
         shortcut_row("c", lang.modal_help_sw_clear(), 8, theme),
         shortcut_row("u", lang.modal_help_sw_update(), 8, theme),
+        shortcut_row(
+            "m / Esc",
+            if lang == crate::i18n::Language::Zh {
+                "勾选 / 清空"
+            } else {
+                "Mark / clear"
+            },
+            8,
+            theme,
+        ),
+        shortcut_row(
+            "r / d",
+            if lang == crate::i18n::Language::Zh {
+                "刷新 / 删除勾选项"
+            } else {
+                "Refresh / delete marked"
+            },
+            8,
+            theme,
+        ),
+        shortcut_row(
+            "g",
+            if lang == crate::i18n::Language::Zh {
+                "批量改区域"
+            } else {
+                "Set region"
+            },
+            8,
+            theme,
+        ),
         Line::from(""),
         Line::from(Span::styled(lang.modal_help_sec_legend(), sec_style)),
         Line::from(vec![

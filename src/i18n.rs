@@ -500,8 +500,8 @@ impl Language {
     pub fn tui_idle_hint(self, cli_bin: &str) -> String {
         let bin_name = cli_bin_basename(cli_bin);
         match self {
-            Language::Zh => format!("Enter 设为当前区全局 PAT · x 选择目录启动 {bin_name} · / 搜索 · f 筛选 · 空格 明细 · ? 查看全部快捷键"),
-            Language::En => format!("Enter to switch PAT · x to launch {bin_name} in folder · / search · f filter · Space details · ? for all shortcuts"),
+            Language::Zh => format!("Enter 设为当前区全局 PAT · x 选择目录启动 {bin_name} · / 搜索 · f 筛选 · m 多选 · 空格 明细 · ? 查看全部快捷键"),
+            Language::En => format!("Enter to switch PAT · x to launch {bin_name} in folder · / search · f filter · m mark · Space details · ? for all shortcuts"),
         }
     }
 

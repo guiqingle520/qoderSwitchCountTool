@@ -173,6 +173,10 @@ pub(super) enum Modal {
     Help,
     Search(String),
     Buckets,
+    Batch {
+        region: Option<Region>,
+        offset: usize,
+    },
 }
 
 // TUI 应用核心运行时状态容器
@@ -215,6 +219,7 @@ impl AccountFilter {
 }
 
 pub(super) struct TuiApp {
+    pub(super) marked: std::collections::BTreeSet<String>,
     pub(super) query: String,
     pub(super) filter: AccountFilter,
     pub(super) next_refresh: Option<Instant>,
@@ -314,6 +319,7 @@ impl TuiApp {
         let saver = ConfigSaver::new(tx.clone());
 
         Self {
+            marked: Default::default(),
             query: String::new(),
             filter: AccountFilter::All,
             next_refresh: None,
@@ -574,6 +580,7 @@ impl TuiApp {
         if self.active_tab == tab {
             return;
         }
+        self.marked.clear();
         self.active_tab = tab;
         self.update_hotkeys();
         self.restore_selection_for(tab, None);
@@ -594,6 +601,7 @@ impl TuiApp {
 
     // 更新两个页签的筛选结果，尽量保留原选中账号。
     pub(super) fn refilter(&mut self) {
+        self.marked.clear();
         let g = self.selected_name_for(RegionTab::Global);
         let c = self.selected_name_for(RegionTab::China);
         (self.global_indices, self.china_indices) =
@@ -614,6 +622,152 @@ impl TuiApp {
             Expiring => All,
         };
         self.refilter();
+    }
+
+    pub(super) fn toggle_mark(&mut self) {
+        if let Some(name) = self.selected_name() {
+            if !self.marked.remove(&name) {
+                self.marked.insert(name);
+            }
+        }
+    }
+
+    fn batch_busy(&mut self) -> bool {
+        if self.in_flight > 0 || self.pending_switch.is_some() || self.pending_clear.is_some() {
+            self.set_toast(
+                if self.lang == Language::Zh {
+                    "请等待刷新或切换完成"
+                } else {
+                    "Wait for refresh or switching to finish"
+                },
+                true,
+            );
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn refresh_marked(&mut self) {
+        if self.marked.is_empty() {
+            self.refresh_all();
+            return;
+        }
+        if self.batch_busy() {
+            return;
+        }
+        self.auto_check = None;
+        let accounts: Vec<_> = self
+            .snapshots
+            .iter_mut()
+            .filter(|s| self.marked.contains(&s.account.name))
+            .map(|s| {
+                s.state = FetchState::Loading;
+                s.account.clone()
+            })
+            .collect();
+        let count = accounts.len();
+        self.marked.clear();
+        self.schedule_refresh();
+        for a in accounts {
+            self.spawn_refresh_for(a);
+        }
+        self.set_toast(
+            if self.lang == Language::Zh {
+                format!("正在刷新 {count} 个账号")
+            } else {
+                format!("Refreshing {count} accounts")
+            },
+            false,
+        );
+    }
+
+    pub(super) fn open_batch(&mut self, change_region: bool) {
+        if self.marked.is_empty() {
+            if change_region {
+                self.set_toast(
+                    if self.lang == Language::Zh {
+                        "先按 m 勾选账号"
+                    } else {
+                        "Mark accounts with m first"
+                    },
+                    false,
+                );
+            } else if let Some(name) = self.selected_name() {
+                self.modal = Modal::ConfirmDelete { name };
+            } else {
+                self.set_toast(self.lang.toast_no_accounts_add(), false);
+            }
+            return;
+        }
+        if !self.batch_busy() {
+            self.modal = Modal::Batch {
+                region: change_region.then_some(self.active_tab.toggle().as_region()),
+                offset: 0,
+            };
+        }
+    }
+
+    pub(super) fn handle_batch_key(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::KeyCode;
+        let Modal::Batch { region, offset } = &mut self.modal else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => self.modal = Modal::None,
+            KeyCode::Up => *offset = offset.saturating_sub(1),
+            KeyCode::Down => *offset = (*offset + 1).min(self.marked.len().saturating_sub(1)),
+            KeyCode::Right | KeyCode::Tab => *region = region.map(|r| r.next()),
+            KeyCode::Left | KeyCode::BackTab => *region = region.map(|r| r.next().next()),
+            KeyCode::Char('y' | 'Y')
+                if key.modifiers.is_empty()
+                    || key.modifiers == crossterm::event::KeyModifiers::SHIFT =>
+            {
+                let target = *region;
+                self.modal = Modal::None;
+                if self.batch_busy() {
+                    return;
+                }
+                let names = std::mem::take(&mut self.marked);
+                let count = names.len();
+                if let Some(r) = target {
+                    for acc in &mut self.config.accounts {
+                        if names.contains(&acc.name) && acc.region != r {
+                            acc.change_region(r);
+                        }
+                    }
+                    for snap in &mut self.snapshots {
+                        if names.contains(&snap.account.name) && snap.account.region != r {
+                            snap.account.change_region(r);
+                            snap.cycle_reset = false;
+                            snap.state = FetchState::Idle;
+                        }
+                    }
+                } else {
+                    self.config.accounts.retain(|a| !names.contains(&a.name));
+                    self.snapshots.retain(|s| !names.contains(&s.account.name));
+                }
+                self.auto_check = None;
+                self.sort_pending = true;
+                self.save_pending = true;
+                self.refilter();
+                self.finish_data_batch();
+                let zh = self.lang == Language::Zh;
+                self.set_toast(
+                    match (target, zh) {
+                        (Some(r), true) => {
+                            format!("{count} 个账号已设为 {} · r 刷新", r.short_tag())
+                        }
+                        (Some(r), false) => {
+                            format!("{count} accounts set to {} · r to refresh", r.short_tag())
+                        }
+                        (None, true) => format!("已删除 {count} 个账号，环境变量未修改"),
+                        (None, false) => format!("Removed {count} accounts. Environment unchanged"),
+                    },
+                    false,
+                );
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn schedule_refresh(&mut self) {
@@ -700,48 +854,36 @@ impl TuiApp {
         self.in_flight = self.in_flight.saturating_sub(1);
         let now = Utc::now();
 
-        if let Some(cfg_acc) = self
+        let stored = self
             .config
             .accounts
             .iter_mut()
-            .find(|a| a.name == name && a.key == key)
-        {
-            self.sort_pending = true;
-            if let Some(reg) = res.detected_region {
-                self.save_pending |= cfg_acc.detected_region != Some(reg);
-                cfg_acc.detected_region = Some(reg);
-            }
-            if let Ok((ref quota, ref profile)) = res.outcome {
-                self.save_pending = true;
-                cfg_acc.cached_quota = Some(quota.clone());
-                if let Some(p) = profile {
-                    cfg_acc.cached_profile = Some(p.clone());
-                }
-                cfg_acc.last_checked_at = Some(now);
-            }
-        }
-
-        if let Some(snap) = self
+            .find(|a| a.name == name && a.key == key);
+        let snapshot = self
             .snapshots
             .iter_mut()
-            .find(|s| s.account.name == name && s.account.key == key)
-        {
+            .find(|s| s.account.name == name && s.account.key == key);
+        if let (Some(acc), Some(snap)) = (stored, snapshot) {
+            self.sort_pending = true;
             if let Some(reg) = res.detected_region {
+                self.save_pending |= acc.detected_region != Some(reg);
+                acc.detected_region = Some(reg);
                 snap.account.detected_region = Some(reg);
             }
             match res.outcome {
                 Ok((quota, profile)) => {
-                    snap.cycle_reset = snap.account.cached_quota.as_ref().is_some_and(|old| {
+                    self.save_pending = true;
+                    snap.cycle_reset = acc.cached_quota.as_ref().is_some_and(|old| {
                         old.expires_at
                             .zip(quota.expires_at)
                             .is_some_and(|(a, b)| b > a)
                             && quota.total_used() < old.total_used()
                     });
-                    snap.account.cached_quota = Some(quota);
+                    acc.record_usage(quota, now);
                     if let Some(p) = profile {
-                        snap.account.cached_profile = Some(p);
+                        acc.cached_profile = Some(p);
                     }
-                    snap.account.last_checked_at = Some(now);
+                    snap.account.clone_from(acc);
                     snap.state = FetchState::Ok;
                 }
                 Err(err) => {
@@ -820,6 +962,14 @@ impl TuiApp {
         (self.global_indices, self.china_indices) =
             Self::partition_indices(&self.snapshots, &self.query, self.filter);
         self.restore_all_selections(sel_glb.as_deref(), sel_cn.as_deref());
+        if !self.marked.is_empty() {
+            let visible: std::collections::BTreeSet<_> = self
+                .active_indices()
+                .iter()
+                .map(|&i| self.snapshots[i].account.name.as_str())
+                .collect();
+            self.marked.retain(|n| visible.contains(n.as_str()));
+        }
         true
     }
 
@@ -1422,6 +1572,82 @@ mod tests {
     use crate::tui::tests::{account, test_app};
 
     #[tokio::test]
+    async fn marked_actions_follow_names_and_require_confirmation() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut a = account("a", Region::Global);
+        a.record_usage(
+            crate::api::parse_quota_usage(&serde_json::json!({"userQuota":{"total":100}})).unwrap(),
+            Utc::now(),
+        );
+        let (mut app, _) = test_app(vec![
+            a,
+            account("b", Region::Global),
+            account("c", Region::Global),
+        ]);
+        app.saver = ConfigSaver::with_writer(app.tx.clone(), |_| Ok(()));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.toggle_mark();
+        app.move_selection(1);
+        app.toggle_mark();
+        let names = app.marked.clone();
+        assert!(names.contains("a"));
+        app.cycle_sort();
+        app.finish_data_batch();
+        assert_eq!(names, app.marked);
+        app.open_batch(false);
+        app.handle_batch_key(key(KeyCode::Enter));
+        assert_eq!(app.config.accounts.len(), 3);
+        app.handle_batch_key(key(KeyCode::Esc));
+        app.open_batch(true);
+        app.handle_batch_key(key(KeyCode::Char('y')));
+        assert_eq!(app.tab_count(RegionTab::China), 2);
+        assert_eq!(app.tab_count(RegionTab::Global), 1);
+        for a in &app.config.accounts {
+            assert_eq!(a.region == Region::China, names.contains(&a.name));
+            assert!(a.history.is_empty() && a.cached_quota.is_none());
+        }
+        app.set_active_tab(RegionTab::China);
+        app.toggle_mark();
+        app.move_selection(1);
+        app.toggle_mark();
+        app.open_batch(false);
+        app.handle_batch_key(key(KeyCode::Char('y')));
+        assert_eq!(app.snapshots.len(), 1);
+        assert_eq!(app.config.accounts.len(), 1);
+        assert!(!names.contains(&app.config.accounts[0].name));
+        assert!(app.selected_snapshot().is_none());
+        app.saver.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn marks_clear_on_scope_change_and_partial_refresh_is_isolated() {
+        let (mut app, _) = test_app(vec![
+            account("a", Region::Global),
+            account("b", Region::Global),
+        ]);
+        app.toggle_mark();
+        app.set_active_tab(RegionTab::China);
+        assert!(app.marked.is_empty());
+        app.set_active_tab(RegionTab::Global);
+        app.toggle_mark();
+        app.query = "b".into();
+        app.refilter();
+        assert!(app.marked.is_empty());
+        app.toggle_mark();
+        app.config.settings.auto_switch = true;
+        app.refresh_marked();
+        assert_eq!(app.in_flight, 1);
+        assert!(app.auto_check.is_none());
+        assert!(app
+            .snapshots
+            .iter()
+            .all(|s| matches!(s.state, FetchState::Loading) == (s.account.name == "b")));
+        app.toggle_mark();
+        app.open_batch(false);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
     async fn auto_switch_requires_fresh_exhaustion_and_same_region() {
         let (mut app, _) = test_app(vec![
             account("a", Region::Global),
@@ -1789,6 +2015,7 @@ mod tests {
             added_at: Utc::now(),
             cached_profile: None,
             cached_quota: None,
+            history: Vec::new(),
             last_checked_at: None,
         }
     }

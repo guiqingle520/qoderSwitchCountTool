@@ -13,6 +13,7 @@ mod runner;
 mod store;
 mod tui;
 mod updater;
+mod usage;
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -82,6 +83,11 @@ async fn run() -> Result<()> {
 
     // 未指定子命令时默认启动交互式 TUI 面板
     match cli.command.unwrap_or(Commands::Tui) {
+        Commands::Export {
+            format,
+            output,
+            region,
+        } => usage::export(&cfg, region, format, output.as_deref())?,
         Commands::Tui => {
             let action = run_tui(cfg.clone(), client.clone(), lang).await?;
             match action {
@@ -298,11 +304,10 @@ async fn refresh_snapshots(
         }
         let state = match res.outcome {
             Ok((quota, profile)) => {
-                acc.cached_quota = Some(quota);
+                acc.record_usage(quota, now);
                 if let Some(p) = profile {
                     acc.cached_profile = Some(p);
                 }
-                acc.last_checked_at = Some(now);
                 dirty = true;
                 FetchState::Ok
             }
@@ -442,6 +447,7 @@ async fn handle_add(
         added_at: Utc::now(),
         cached_profile: None,
         cached_quota: None,
+        history: Vec::new(),
         last_checked_at: None,
     };
 
@@ -585,9 +591,7 @@ fn handle_edit(
     }
 
     if clear_cache {
-        acc.cached_quota = None;
-        acc.cached_profile = None;
-        acc.last_checked_at = None;
+        acc.clear_usage();
     }
 
     let display_name = acc.name.clone();
@@ -612,11 +616,10 @@ async fn ensure_resolved_region(
             if let Some(stored) = find_account_mut(cfg, name) {
                 stored.detected_region = Some(reg);
                 if let Ok((quota, profile)) = res.outcome {
-                    stored.cached_quota = Some(quota);
+                    stored.record_usage(quota, Utc::now());
                     if let Some(p) = profile {
                         stored.cached_profile = Some(p);
                     }
-                    stored.last_checked_at = Some(Utc::now());
                 }
             }
             let _ = save_config(cfg);

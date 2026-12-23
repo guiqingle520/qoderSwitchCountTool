@@ -32,6 +32,17 @@ pub enum Commands {
     /// Launch the interactive terminal dashboard (default when no subcommand is passed)
     Tui,
 
+    /// Export anonymized cached quota totals without making network requests
+    Export {
+        #[arg(long, value_enum, default_value = "csv")]
+        format: crate::usage::ReportFormat,
+        /// Write a new file instead of stdout (never overwrites)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = RegionScope::All)]
+        region: RegionScope,
+    },
+
     /// List configured accounts and check credit balances
     #[command(visible_alias = "list")]
     Ls {
