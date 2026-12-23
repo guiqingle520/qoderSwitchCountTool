@@ -266,18 +266,33 @@ impl QuotaUsage {
         sum
     }
 
-    /// 返回主套餐使用率百分比（`0.0..=100.0`）；若无主套餐则回退为总容量使用率。
-    pub fn plan_usage_pct(&self) -> f64 {
-        if let Some(p) = &self.plan {
-            return p.percentage.clamp(0.0, 100.0);
-        }
+    /// 计算所有可用额度桶的整体使用率百分比（`0.0..=100.0`）。
+    ///
+    /// 按所有可用额度桶（主套餐、加油包、组织资源包）的「总已用 / 总容量」统一计算；
+    /// 当总容量为 0 时，回退到首个可用额度桶或主套餐的百分比字段。
+    pub fn total_usage_pct(&self) -> f64 {
         let cap = self.total_capacity();
-        if cap > 0.0 {
-            let used = (cap - self.total_remaining()).max(0.0);
-            ((used / cap) * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
+        if cap.is_finite() && cap > 0.0 {
+            let pct = (self.total_used() / cap) * 100.0;
+            return if pct.is_finite() {
+                pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
         }
+        [self.plan.as_ref(), self.addon.as_ref(), self.org.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|b| b.available)
+            .or(self.plan.as_ref())
+            .map(|b| {
+                if b.percentage.is_finite() {
+                    b.percentage.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0)
     }
 }
 
@@ -567,12 +582,12 @@ impl AccountSnapshot {
             .unwrap_or(0.0)
     }
 
-    /// 获取缓存的使用率百分比；无缓存数据时默认返回 `100.0`，以便在使用率升序排序时沉底。
+    /// 获取缓存的整体使用率百分比（含主套餐、加油包与组织资源包）；无缓存数据时默认返回 `100.0`，以便在使用率升序排序时沉底。
     pub fn usage_pct(&self) -> f64 {
         self.account
             .cached_quota
             .as_ref()
-            .map(QuotaUsage::plan_usage_pct)
+            .map(QuotaUsage::total_usage_pct)
             .unwrap_or(100.0)
     }
 }
@@ -635,6 +650,7 @@ pub fn sort_snapshots(snapshots: &mut [AccountSnapshot], sort_by: SortBy) {
                         .partial_cmp(&a.remaining_credits())
                         .unwrap_or(Ordering::Equal)
                 })
+                .then_with(|| a.sort_name.cmp(&b.sort_name))
         }
         SortBy::Region => a
             .account
@@ -946,5 +962,57 @@ mod tests {
 
         snap.account.cached_quota = None;
         assert_eq!(snap.used_credits(), 0.0);
+    }
+
+    #[test]
+    fn total_usage_pct_includes_available_addon_and_org_buckets() {
+        let mut snap = make_snap("zhoumin2.ex", 0.0, 0.0, false, false);
+        {
+            let q = snap.account.cached_quota.as_mut().unwrap();
+            q.org = Some(QuotaBucket {
+                total: 3000.0,
+                used: 101.0,
+                remaining: 2899.0,
+                percentage: (101.0 / 3000.0) * 100.0,
+                unit: "credits".to_string(),
+                available: true,
+            });
+            // 主套餐 0/3000 (100%) + 组织包 2899/3000 (3%) => 合计已用 3101 / 6000 ≈ 51.68%
+            let expected = (3101.0 / 6000.0) * 100.0;
+            assert!((q.total_usage_pct() - expected).abs() < 0.01);
+        }
+        assert!((snap.usage_pct() - (3101.0 / 6000.0) * 100.0).abs() < 0.01);
+
+        // 不可用的组织包不计入总容量与整体使用率
+        snap.account
+            .cached_quota
+            .as_mut()
+            .unwrap()
+            .org
+            .as_mut()
+            .unwrap()
+            .available = false;
+        assert!((snap.usage_pct() - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sort_by_usage_ranks_accounts_with_extra_credits_by_total_usage() {
+        let low = make_snap("low-usage", 1535.0, 0.0, false, false); // ~48.8%
+        let mid = make_snap("mid-usage", 966.0, 0.0, false, false); // ~67.8%
+        let high = make_snap("high-usage", 88.0, 0.0, false, false); // ~97.1%
+        let mut with_org = make_snap("with-org", 0.0, 0.0, false, false);
+        with_org.account.cached_quota.as_mut().unwrap().org = Some(QuotaBucket {
+            total: 3000.0,
+            used: 101.0,
+            remaining: 2899.0,
+            percentage: (101.0 / 3000.0) * 100.0,
+            unit: "credits".to_string(),
+            available: true,
+        }); // 3101/6000 ≈ 51.7%
+
+        let mut snaps = vec![high, with_org, mid, low];
+        sort_snapshots(&mut snaps, SortBy::Usage);
+        let order: Vec<&str> = snaps.iter().map(|s| s.account.name.as_str()).collect();
+        assert_eq!(order, vec!["low-usage", "with-org", "mid-usage", "high-usage"]);
     }
 }

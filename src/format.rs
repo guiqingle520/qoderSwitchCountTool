@@ -199,37 +199,18 @@ pub fn render_accounts_table(
                 if let Some(q) = &snap.account.cached_quota {
                     total_remaining += q.total_remaining();
                     total_used += q.total_used();
-                    let plan_cell = if let Some(plan) = &q.plan {
-                        let bar = render_bar_ansi(plan.percentage, 10);
+                    let plan_cell = if q.total_capacity() > 0.0 {
+                        let pct = q.total_usage_pct();
+                        let bar = render_bar_ansi(pct, 10);
                         let txt = format!(
-                            "{bar} {}/{} ({:.0}%)",
-                            format_credits(plan.remaining),
-                            format_credits(plan.total),
-                            plan.percentage
+                            "{bar} {}/{} ({pct:.0}%)",
+                            format_credits(q.total_remaining()),
+                            format_credits(q.total_capacity()),
                         );
                         let c = Cell::new(txt);
-                        if plan.percentage >= 95.0 {
+                        if pct >= 95.0 {
                             c.fg(Color::Red)
-                        } else if plan.percentage >= 80.0 {
-                            c.fg(Color::Yellow)
-                        } else {
-                            c
-                        }
-                    } else if q.total_capacity() > 0.0 {
-                        let pct = q.plan_usage_pct();
-                        let pct_safe = if pct.is_finite() {
-                            pct.clamp(0.0, 100.0)
-                        } else {
-                            0.0
-                        };
-                        let c = Cell::new(format!(
-                            "{} {} ({pct_safe:.0}%)",
-                            format_credits(q.total_remaining()),
-                            lang.rem_short(),
-                        ));
-                        if pct_safe >= 95.0 {
-                            c.fg(Color::Red)
-                        } else if pct_safe >= 80.0 {
+                        } else if pct >= 80.0 {
                             c.fg(Color::Yellow)
                         } else {
                             c
@@ -507,16 +488,64 @@ mod tests {
         };
         let snap = AccountSnapshot::from_record(rec, &EnvTokenSet::default(), &EnvTokenSet::default());
 
-        let zh = render_accounts_table(&[snap.clone()], &EnvTokenSet::default(), &EnvTokenSet::default(), "cfg.json", Language::Zh);
+        let zh = render_accounts_table(std::slice::from_ref(&snap), &EnvTokenSet::default(), &EnvTokenSet::default(), "cfg.json", Language::Zh);
         assert!(zh.contains("已消耗总积分: 1,485 积分"), "{zh}");
-        assert!(zh.contains("1,515 剩余 (50%)"), "{zh}");
+        assert!(zh.contains("1,515/3,000 (50%)"), "{zh}");
 
-        let en = render_accounts_table(&[snap.clone()], &EnvTokenSet::default(), &EnvTokenSet::default(), "cfg.json", Language::En);
+        let en = render_accounts_table(std::slice::from_ref(&snap), &EnvTokenSet::default(), &EnvTokenSet::default(), "cfg.json", Language::En);
         assert!(en.contains("Total Used: 1,485 credits"), "{en}");
-        assert!(en.contains("1,515 rem (50%)"), "{en}");
+        assert!(en.contains("1,515/3,000 (50%)"), "{en}");
 
-        let json: serde_json::Value = serde_json::from_str(&render_accounts_json(&[snap], &EnvTokenSet::default()).unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&render_accounts_json(std::slice::from_ref(&snap), &EnvTokenSet::default()).unwrap()).unwrap();
         assert_eq!(json["total_used"].as_f64(), Some(1485.0));
         assert_eq!(json["accounts"][0]["total_used"].as_f64(), Some(1485.0));
+    }
+
+    #[test]
+    fn render_table_merges_plan_and_org_into_total_credits_and_usage_pct() {
+        let rec = AccountRecord {
+            name: "zhoumin2.ex".to_string(),
+            key: "pt-zm-1234567890".to_string(),
+            region: Region::Global,
+            detected_region: Some(Region::Global),
+            base_url: None,
+            note: None,
+            added_at: Utc::now(),
+            cached_profile: None,
+            cached_quota: Some(QuotaUsage {
+                user_id: None,
+                user_type: Some("teams".to_string()),
+                usage_type: Some("credits".to_string()),
+                is_quota_exceeded: false,
+                expires_at: None,
+                plan: Some(QuotaBucket {
+                    total: 3000.0,
+                    used: 3000.0,
+                    remaining: 0.0,
+                    percentage: 100.0,
+                    unit: "credits".to_string(),
+                    available: true,
+                }),
+                addon: None,
+                org: Some(QuotaBucket {
+                    total: 3000.0,
+                    used: 101.0,
+                    remaining: 2899.0,
+                    percentage: (101.0 / 3000.0) * 100.0,
+                    unit: "credits".to_string(),
+                    available: true,
+                }),
+            }),
+            last_checked_at: None,
+        };
+        let snap = AccountSnapshot::from_record(rec, &EnvTokenSet::default(), &EnvTokenSet::default());
+
+        let zh = render_accounts_table(std::slice::from_ref(&snap), &EnvTokenSet::default(), &EnvTokenSet::default(), "cfg.json", Language::Zh);
+        assert!(zh.contains("2,899/6,000 (52%)"), "{zh}");
+        assert!(zh.contains("组织包: 2,899/3,000"), "{zh}");
+
+        let en = render_accounts_table(std::slice::from_ref(&snap), &EnvTokenSet::default(), &EnvTokenSet::default(), "cfg.json", Language::En);
+        assert!(en.contains("2,899/6,000 (52%)"), "{en}");
+        assert!(en.contains("Org: 2,899/3,000"), "{en}");
     }
 }

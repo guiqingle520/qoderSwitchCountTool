@@ -23,7 +23,7 @@ mod save;
 mod state;
 mod theme;
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    self, disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -47,6 +47,146 @@ use state::{Modal, TuiApp, TuiMessage};
 
 // 顶栏状态同步中的 Braille 点阵旋转动画帧
 pub(crate) const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+// TUI 启动时的默认最小窗口尺寸（列 × 行）：
+// - 144 列：左侧身份列可展示完整邮箱，右侧详情面板可使用完整 10 格进度条；
+// - 36 行：可同时展示更多账号并兼顾 1080p / 125% DPI 屏幕高度。
+// 仅在当前窗口小于目标尺寸时尝试放大，绝不缩小用户已手动拉大或最大化的窗口。
+const DEFAULT_MIN_COLS: u16 = 144;
+const DEFAULT_MIN_ROWS: u16 = 36;
+
+fn should_skip_window_resize_from_env(
+    tmux: Option<&str>,
+    sty: Option<&str>,
+    term_program: Option<&str>,
+    terminal_emulator: Option<&str>,
+) -> bool {
+    if tmux.is_some_and(|v| !v.trim().is_empty()) || sty.is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    if term_program.is_some_and(|v| v.trim().eq_ignore_ascii_case("vscode")) {
+        return true;
+    }
+    if terminal_emulator.is_some_and(|v| v.to_ascii_lowercase().contains("jetbrains")) {
+        return true;
+    }
+    false
+}
+
+fn compute_startup_window_size(
+    cur_cols: u16,
+    cur_rows: u16,
+    max_bounds: Option<(u16, u16)>,
+) -> Option<(u16, u16)> {
+    if cur_cols == 0 || cur_rows == 0 {
+        return None;
+    }
+    let mut target_cols = cur_cols.max(DEFAULT_MIN_COLS);
+    let mut target_rows = cur_rows.max(DEFAULT_MIN_ROWS);
+    if let Some((max_cols, max_rows)) = max_bounds {
+        if max_cols > 0 {
+            target_cols = target_cols.min(max_cols).max(cur_cols);
+        }
+        if max_rows > 0 {
+            target_rows = target_rows.min(max_rows).max(cur_rows);
+        }
+    }
+    (target_cols > cur_cols || target_rows > cur_rows).then_some((target_cols, target_rows))
+}
+
+#[cfg(windows)]
+fn try_resize_windows_conhost() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleScreenBufferInfo, GetConsoleWindow, GetLargestConsoleWindowSize, GetStdHandle,
+        SetConsoleScreenBufferSize, SetConsoleWindowInfo, CONSOLE_SCREEN_BUFFER_INFO, COORD,
+        SMALL_RECT, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+    // Windows Terminal（含 Win11 默认终端托管的 ConPTY）下控制台窗口为隐藏伪终端窗口，
+    // 应跳过 ConHost API 并交由 XTWINOPS (`CSI 8 ; rows ; cols t`) 请求外层窗口放大。
+    if std::env::var_os("WT_SESSION").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+        if GetConsoleScreenBufferInfo(handle, &mut info) == 0 {
+            return false;
+        }
+        let cur_cols = (info.srWindow.Right - info.srWindow.Left + 1).max(0) as u16;
+        let cur_rows = (info.srWindow.Bottom - info.srWindow.Top + 1).max(0) as u16;
+        let largest = GetLargestConsoleWindowSize(handle);
+        let max_bounds = (largest.X > 0 && largest.Y > 0).then_some((
+            (largest.X as u16).saturating_sub(2).max(cur_cols),
+            (largest.Y as u16).saturating_sub(2).max(cur_rows),
+        ));
+        let Some((target_cols, target_rows)) =
+            compute_startup_window_size(cur_cols, cur_rows, max_bounds)
+        else {
+            return true;
+        };
+        let target_x = target_cols.min(i16::MAX as u16) as i16;
+        let target_y = target_rows.min(i16::MAX as u16) as i16;
+        let grow_buf = COORD {
+            X: info.dwSize.X.max(target_x),
+            Y: info.dwSize.Y.max(target_y),
+        };
+        if SetConsoleScreenBufferSize(handle, grow_buf) == 0 {
+            return false;
+        }
+        let rect = SMALL_RECT {
+            Left: 0,
+            Top: 0,
+            Right: target_x - 1,
+            Bottom: target_y - 1,
+        };
+        if SetConsoleWindowInfo(handle, 1, &rect) == 0 {
+            return false;
+        }
+        let _ = SetConsoleScreenBufferSize(
+            handle,
+            COORD {
+                X: target_x,
+                Y: target_y,
+            },
+        );
+        true
+    }
+}
+
+fn ensure_min_terminal_size(stdout: &mut Stdout) {
+    if should_skip_window_resize_from_env(
+        std::env::var("TMUX").ok().as_deref(),
+        std::env::var("STY").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var("TERMINAL_EMULATOR").ok().as_deref(),
+    ) {
+        return;
+    }
+
+    #[cfg(windows)]
+    if try_resize_windows_conhost() {
+        return;
+    }
+
+    if let Ok((cur_cols, cur_rows)) = terminal::size() {
+        if let Some((target_cols, target_rows)) =
+            compute_startup_window_size(cur_cols, cur_rows, None)
+        {
+            let _ = write!(stdout, "\x1b[8;{target_rows};{target_cols}t");
+            let _ = stdout.flush();
+        }
+    }
+}
 
 /// 用户退出 TUI 后需要由主程序衔接执行的动作。
 ///
@@ -81,6 +221,7 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(err.into());
         }
+        ensure_min_terminal_size(&mut stdout);
         let backend = CrosstermBackend::new(stdout);
         match Terminal::new(backend) {
             Ok(terminal) => Ok(Self { terminal }),
@@ -1144,5 +1285,63 @@ mod tests {
         };
         assert_eq!(state.input, "keep-this");
         assert_eq!(state.focus, modal_run_dir::RunDirFocus::Browse);
+    }
+
+    #[test]
+    fn startup_window_size_grows_small_windows_and_never_shrinks() {
+        assert_eq!(
+            compute_startup_window_size(120, 30, None),
+            Some((DEFAULT_MIN_COLS, DEFAULT_MIN_ROWS))
+        );
+        assert_eq!(compute_startup_window_size(160, 44, None), None);
+        assert_eq!(
+            compute_startup_window_size(180, 28, None),
+            Some((180, DEFAULT_MIN_ROWS))
+        );
+        assert_eq!(
+            compute_startup_window_size(120, 30, Some((136, 34))),
+            Some((136, 34))
+        );
+        // 即使屏幕上限小于当前尺寸，也不主动缩小用户窗口
+        assert_eq!(
+            compute_startup_window_size(150, 40, Some((136, 34))),
+            None
+        );
+        assert_eq!(compute_startup_window_size(0, 30, None), None);
+    }
+
+    #[test]
+    fn startup_window_resize_skips_multiplexers_and_ide_terminals() {
+        assert!(!should_skip_window_resize_from_env(None, None, None, None));
+        assert!(!should_skip_window_resize_from_env(
+            None,
+            None,
+            Some("Apple_Terminal"),
+            None
+        ));
+        assert!(should_skip_window_resize_from_env(
+            Some("/tmp/tmux-1000/default,123,0"),
+            None,
+            None,
+            None
+        ));
+        assert!(should_skip_window_resize_from_env(
+            None,
+            Some("1234.pts-0"),
+            None,
+            None
+        ));
+        assert!(should_skip_window_resize_from_env(
+            None,
+            None,
+            Some("vscode"),
+            None
+        ));
+        assert!(should_skip_window_resize_from_env(
+            None,
+            None,
+            None,
+            Some("JetBrains-JediTerm")
+        ));
     }
 }

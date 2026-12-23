@@ -201,7 +201,7 @@ impl Language {
                 "别名",
                 "区域",
                 "账号 / 套餐",
-                "套餐积分",
+                "可用额度",
                 "加油包 / 组织包",
                 "到期时间",
             ],
@@ -210,7 +210,7 @@ impl Language {
                 "Name",
                 "Reg",
                 "Account / Plan",
-                "Plan Credits",
+                "Credits",
                 "Add-on / Org",
                 "Expires",
             ],
@@ -348,15 +348,22 @@ impl Language {
 
     pub fn tui_table_headers_wide(self) -> [&'static str; 5] {
         match self {
-            Language::Zh => ["", "账号", "身份", "套餐额度", "附加 / 到期"],
-            Language::En => ["", "Account", "Identity", "Plan Credits", "Extra / Exp"],
+            Language::Zh => ["", "账号", "身份", "可用额度", "附加 / 到期"],
+            Language::En => ["", "Account", "Identity", "Credits", "Extra / Exp"],
         }
     }
 
     pub fn tui_table_headers_compact(self) -> [&'static str; 4] {
         match self {
-            Language::Zh => ["", "账号", "套餐额度", "附加 / 到期"],
-            Language::En => ["", "Account", "Plan Credits", "Extra / Exp"],
+            Language::Zh => ["", "账号", "可用额度", "附加 / 到期"],
+            Language::En => ["", "Account", "Credits", "Extra / Exp"],
+        }
+    }
+
+    pub fn tui_extra_included(self, credits: &str) -> String {
+        match self {
+            Language::Zh => format!("含{credits}"),
+            Language::En => format!("incl {credits}"),
         }
     }
 

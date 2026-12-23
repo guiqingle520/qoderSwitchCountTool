@@ -566,7 +566,7 @@ fn extra_and_expiry_line(snap: &AccountSnapshot, lang: Language, theme: Theme) -
     let mut spans = Vec::new();
     if extra > 0.0 {
         spans.push(Span::styled(
-            format!("+{}", format_credits(extra)),
+            lang.tui_extra_included(&format_credits(extra)),
             Style::default().fg(theme.info),
         ));
         spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
@@ -709,54 +709,38 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
                 }
                 _ => {
                     if let Some(q) = &snap.account.cached_quota {
-                        if let Some(plan) = &q.plan {
+                        let total_cap = q.total_capacity();
+                        if total_cap > 0.0 {
+                            let pct = q.total_usage_pct();
                             let (remaining_style, total_style) =
-                                theme.table_quota_styles(plan.percentage, is_selected);
+                                theme.table_quota_styles(pct, is_selected);
                             let pct_style = if is_selected && theme.mode == ColorMode::Ansi16 {
                                 Style::default().fg(Color::Black)
                             } else {
-                                Style::default().fg(theme.quota_color(plan.percentage))
+                                Style::default().fg(theme.quota_color(pct))
                             };
                             Line::from(vec![
                                 Span::styled(
-                                    format_credits(plan.remaining),
+                                    format_credits(q.total_remaining()),
                                     remaining_style,
                                 ),
                                 Span::styled(
-                                    format!("/{}", format_credits(plan.total)),
+                                    format!("/{}", format_credits(total_cap)),
                                     total_style,
                                 ),
-                                Span::styled(
-                                    format_usage_pct(plan.percentage),
-                                    pct_style,
-                                ),
+                                Span::styled(format_usage_pct(pct), pct_style),
                             ])
                         } else {
-                            let rem_style = if is_selected && theme.mode == ColorMode::Ansi16 {
-                                Style::default()
-                                    .fg(Color::LightGreen)
-                                    .add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::default().fg(theme.ok)
-                            };
-                            let mut spans = vec![Span::styled(
+                            let pct = q.total_usage_pct();
+                            let (rem_style, _) = theme.table_quota_styles(pct, is_selected);
+                            Line::from(Span::styled(
                                 format!(
                                     "{} {}",
                                     format_credits(q.total_remaining()),
                                     lang.rem_short()
                                 ),
                                 rem_style,
-                            )];
-                            if q.total_capacity() > 0.0 {
-                                let pct = q.plan_usage_pct();
-                                let pct_style = if is_selected && theme.mode == ColorMode::Ansi16 {
-                                    Style::default().fg(Color::Black)
-                                } else {
-                                    Style::default().fg(theme.quota_color(pct))
-                                };
-                                spans.push(Span::styled(format_usage_pct(pct), pct_style));
-                            }
-                            Line::from(spans)
+                            ))
                         }
                     } else if snap.state == FetchState::Loading {
                         Line::from(Span::styled(
@@ -811,14 +795,14 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut TuiApp, show_identity: bool
             Constraint::Length(15),
             Constraint::Min(14),
             Constraint::Length(20),
-            Constraint::Length(16),
+            Constraint::Length(17),
         ]
     } else {
         vec![
             Constraint::Length(3),
             Constraint::Min(14),
             Constraint::Length(19),
-            Constraint::Length(15),
+            Constraint::Length(16),
         ]
     };
 
@@ -1010,7 +994,7 @@ fn render_inspector_wide(f: &mut Frame, area: Rect, app: &TuiApp) {
     let bar_w = if inner.width >= 42 { 10 } else { 7 };
 
     if let Some(q) = &acc.cached_quota {
-        lines.push(Line::from(vec![
+        let mut summary_spans = vec![
             Span::styled(
                 format_credits(q.total_remaining()),
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
@@ -1023,7 +1007,15 @@ fn render_inspector_wide(f: &mut Frame, area: Rect, app: &TuiApp) {
                 format!("  / {}", format_credits(q.total_capacity())),
                 Style::default().fg(theme.text_primary),
             ),
-        ]));
+        ];
+        if q.total_capacity() > 0.0 {
+            let pct = q.total_usage_pct();
+            summary_spans.push(Span::styled(
+                format_usage_pct(pct),
+                Style::default().fg(theme.quota_color(pct)),
+            ));
+        }
+        lines.push(Line::from(summary_spans));
         if let Some(plan) = &q.plan {
             lines.push(bucket_progress_line(
                 lang.tui_bucket_plan(),
@@ -1243,20 +1235,37 @@ fn render_inspector_compact(f: &mut Frame, area: Rect, app: &TuiApp) {
                 Style::default().fg(theme.text_secondary),
             )));
         } else if let Some(q) = &acc.cached_quota {
-            right_lines.push(Line::from(vec![
+            let mut summary_spans = vec![
                 Span::styled(
                     format!("{} ", lang.tui_rem_short_label()),
                     Style::default().fg(theme.text_muted),
                 ),
                 Span::styled(
-                    format!("{} {}", format_credits(q.total_remaining()), lang.credits_unit()),
+                    format_credits(q.total_remaining()),
                     Style::default().fg(accent).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!("  {}", format_expiry(q.expires_at, lang)),
+            ];
+            if q.total_capacity() > 0.0 {
+                let pct = q.total_usage_pct();
+                summary_spans.push(Span::styled(
+                    format!("/{}", format_credits(q.total_capacity())),
+                    Style::default().fg(theme.text_primary),
+                ));
+                summary_spans.push(Span::styled(
+                    format_usage_pct(pct),
+                    Style::default().fg(theme.quota_color(pct)),
+                ));
+            } else {
+                summary_spans.push(Span::styled(
+                    format!(" {}", lang.credits_unit()),
                     Style::default().fg(theme.text_secondary),
-                ),
-            ]));
+                ));
+            }
+            summary_spans.push(Span::styled(
+                format!("  {}", format_expiry(q.expires_at, lang)),
+                Style::default().fg(theme.text_secondary),
+            ));
+            right_lines.push(Line::from(summary_spans));
             if let Some(plan) = &q.plan {
                 right_lines.push(bucket_progress_line(
                     lang.tui_bucket_plan(),
@@ -1266,18 +1275,31 @@ fn render_inspector_compact(f: &mut Frame, area: Rect, app: &TuiApp) {
                     theme,
                 ));
             }
-            let extra = available_extra_credits(q.addon.as_ref(), q.org.as_ref());
-            if extra > 0.0 {
-                right_lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{}: ", lang.tui_bucket_addon()),
-                        Style::default().fg(theme.text_muted),
-                    ),
-                    Span::styled(
-                        format!("+{}", format_credits(extra)),
-                        Style::default().fg(theme.info),
-                    ),
-                ]));
+            if let Some(addon) = q
+                .addon
+                .as_ref()
+                .filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0))
+            {
+                right_lines.push(bucket_progress_line(
+                    lang.tui_bucket_addon(),
+                    addon,
+                    6,
+                    8,
+                    theme,
+                ));
+            }
+            if let Some(org) = q
+                .org
+                .as_ref()
+                .filter(|b| b.available && (b.total > 0.0 || b.remaining > 0.0))
+            {
+                right_lines.push(bucket_progress_line(
+                    lang.tui_bucket_org(),
+                    org,
+                    6,
+                    8,
+                    theme,
+                ));
             }
         } else {
             right_lines.push(Line::from(Span::styled(
@@ -1298,10 +1320,28 @@ fn render_inspector_compact(f: &mut Frame, area: Rect, app: &TuiApp) {
             Style::default().fg(theme.text_secondary),
         ))];
         if let Some(q) = &acc.cached_quota {
-            lines.push(Line::from(Span::styled(
-                format!("{} {}", format_credits(q.total_remaining()), lang.credits_unit()),
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            )));
+            if q.total_capacity() > 0.0 {
+                let pct = q.total_usage_pct();
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format_credits(q.total_remaining()),
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("/{}", format_credits(q.total_capacity())),
+                        Style::default().fg(theme.text_primary),
+                    ),
+                    Span::styled(
+                        format_usage_pct(pct),
+                        Style::default().fg(theme.quota_color(pct)),
+                    ),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("{} {}", format_credits(q.total_remaining()), lang.credits_unit()),
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                )));
+            }
         }
         if let FetchState::Err(err) = &snap.state {
             lines.push(Line::from(Span::styled(
@@ -1767,6 +1807,12 @@ mod tests {
             .position(|&idx| app.snapshots[idx].account.name == "work-main")
             .unwrap();
         let quota_index = app.tab_indices(tab)[quota_row];
+        app.snapshots[quota_index]
+            .account
+            .cached_quota
+            .as_mut()
+            .unwrap()
+            .addon = None;
 
         for (
             remaining,
@@ -2024,8 +2070,20 @@ mod tests {
                 "wide top bar should show total used credits:\n{wide}"
             );
             assert!(
+                wide.contains("2,150/3,500 (39%)"),
+                "wide table should show total credits and overall usage percentage:\n{wide}"
+            );
+            assert!(
+                wide.contains(&lang.tui_extra_included("500")),
+                "wide table should indicate included extra credits:\n{wide}"
+            );
+            assert!(
+                wide.contains("/ 3,500 (39%)"),
+                "wide inspector should show overall usage percentage:\n{wide}"
+            );
+            assert!(
                 wide.contains("1,650/3,000 (45%)"),
-                "wide table should show usage percentage:\n{wide}"
+                "wide inspector should still show plan breakdown:\n{wide}"
             );
             assert!(
                 wide.contains(lang.tui_inspector_title()),
@@ -2043,8 +2101,8 @@ mod tests {
                 "compact top bar should show total used credits:\n{compact}"
             );
             assert!(
-                compact.contains("1,650/3,000 (45%)"),
-                "compact table should show usage percentage:\n{compact}"
+                compact.contains("2,150/3,500 (39%)"),
+                "compact table should show total credits and overall usage percentage:\n{compact}"
             );
             assert!(
                 compact.contains(&lang.tui_inspector_compact_title("work-main")),
@@ -2058,11 +2116,11 @@ mod tests {
             let tiny = render_to_string(&mut app, 56, 16);
             assert!(tiny.contains("work-main"), "tiny should still render table:\n{tiny}");
             assert!(
-                tiny.contains("1,650/3,000 (45%)"),
-                "tiny table should still show usage percentage:\n{tiny}"
+                tiny.contains("2,150/3,500 (39%)"),
+                "tiny table should still show total credits and usage percentage:\n{tiny}"
             );
 
-            // 验证无主套餐（仅组织包）的账号在列表中也会展示消耗百分比，并计入总已用
+            // 验证无主套餐（仅组织包）的账号在列表中也会展示总额度与消耗百分比，并计入总已用
             let mut org_only = crate::tui::tests::account("org-only", Region::Global);
             org_only.cached_quota = Some(crate::models::QuotaUsage {
                 user_id: None,
@@ -2091,8 +2149,78 @@ mod tests {
                 "wide top bar should include org-only used credits:\n{org_screen}"
             );
             assert!(
-                org_screen.contains(&format!("1,515 {} (50%)", lang.rem_short())),
-                "org-only row should show usage percentage:\n{org_screen}"
+                org_screen.contains("1,515/3,000 (50%)"),
+                "org-only row should show total credits and usage percentage:\n{org_screen}"
+            );
+
+            // 验证主套餐耗尽但组织包有余量时，列表展示总可用额度与总使用率，且附加列提示「含…」
+            let mut exhausted_plan_with_org =
+                crate::tui::tests::account("zhoumin2.ex", Region::Global);
+            exhausted_plan_with_org.cached_quota = Some(crate::models::QuotaUsage {
+                user_id: None,
+                user_type: Some("teams".to_string()),
+                usage_type: Some("credits".to_string()),
+                is_quota_exceeded: false,
+                expires_at: Some(Utc::now() + chrono::Duration::days(8)),
+                plan: Some(QuotaBucket {
+                    total: 3000.0,
+                    used: 3000.0,
+                    remaining: 0.0,
+                    percentage: 100.0,
+                    unit: "credits".to_string(),
+                    available: true,
+                }),
+                addon: None,
+                org: Some(QuotaBucket {
+                    total: 3000.0,
+                    used: 101.0,
+                    remaining: 2899.0,
+                    percentage: (101.0 / 3000.0) * 100.0,
+                    unit: "credits".to_string(),
+                    available: true,
+                }),
+            });
+            let (mut mixed_app, _) = crate::tui::tests::test_app(vec![exhausted_plan_with_org]);
+            mixed_app.lang = lang;
+            mixed_app.theme = Theme::from_mode(ColorMode::TrueColor);
+            mixed_app.snapshots[0].state = FetchState::Ok;
+            let mixed_screen = render_to_string(&mut mixed_app, 132, 32);
+            assert!(
+                mixed_screen.contains("2,899/6,000 (52%)"),
+                "mixed account row should merge plan and org credits:\n{mixed_screen}"
+            );
+            assert!(
+                mixed_screen.contains(&lang.tui_extra_included("2,899")),
+                "mixed account row should show included extra credits:\n{mixed_screen}"
+            );
+            assert!(
+                mixed_screen.contains("/ 6,000 (52%)"),
+                "mixed account inspector should show overall usage percentage:\n{mixed_screen}"
+            );
+            // 验证选中态下 ANSI 16 色按整体使用率（52%）显示绿色，而非按主套餐（100%）标红
+            mixed_app.theme = Theme::from_mode(ColorMode::Ansi16);
+            let mut ansi_term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(132, 16)).unwrap();
+            ansi_term.draw(|frame| render_ui(frame, &mut mixed_app)).unwrap();
+            let mixed_row = ansi_term
+                .backend()
+                .buffer()
+                .content
+                .chunks_exact(132)
+                .find(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                        .contains("2,899/6,000")
+                })
+                .expect("mixed account row should render 2,899/6,000");
+            let rem_cells = mixed_row
+                .windows(5)
+                .find(|cells| cells.iter().map(|c| c.symbol()).collect::<String>() == "2,899")
+                .unwrap();
+            assert!(
+                rem_cells.iter().all(|c| c.fg == Color::LightGreen && c.bg == mixed_app.theme.bg_selected),
+                "exhausted plan with healthy org pack should use green healthy style, not red"
             );
 
             let standard = render_to_string(&mut app, 120, 30);
